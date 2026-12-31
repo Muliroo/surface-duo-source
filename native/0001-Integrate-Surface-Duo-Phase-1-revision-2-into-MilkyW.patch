@@ -1,0 +1,2374 @@
+From a28422cb7454cf7e48d0dba7bede02d3b5f3140a Mon Sep 17 00:00:00 2001
+From: Duo Integration <dev@duo.local>
+Date: Thu, 31 Dec 2026 03:57:20 -0300
+Subject: [PATCH] Integrate Surface Duo Phase 1 (revision 2) into MilkyWay
+
+---
+ tweak_sources/MilkyWay/Core/DuoCore.h         |  77 ++++
+ tweak_sources/MilkyWay/Core/DuoLayout.h       |  67 ++++
+ tweak_sources/MilkyWay/Core/DuoModel.h        | 111 ++++++
+ tweak_sources/MilkyWay/Core/DuoPolicy.h       |  51 +++
+ tweak_sources/MilkyWay/DUO_PHASE1.md          |  65 ++++
+ .../MilkyWay/DUO_PHASE1_CORRECTIONS.md        |  98 +++++
+ .../MilkyWay/DUO_PHASE1_REVISION2.md          | 178 +++++++++
+ tweak_sources/MilkyWay/DuoCore.m              | 233 +++++++++++
+ tweak_sources/MilkyWay/DuoLayout.c            | 116 ++++++
+ tweak_sources/MilkyWay/DuoModel.c             | 364 ++++++++++++++++++
+ tweak_sources/MilkyWay/DuoPolicy.c            |  24 ++
+ .../MilkyWay/MWBackgrounderManager.h          |   2 +
+ .../MilkyWay/MWBackgrounderManager.m          |  33 +-
+ tweak_sources/MilkyWay/MWSceneHelper.h        |   1 +
+ tweak_sources/MilkyWay/MWSceneHelper.m        |  26 +-
+ tweak_sources/MilkyWay/MWWindowView.h         |   2 +
+ tweak_sources/MilkyWay/MWWindowView.m         |  69 +++-
+ tweak_sources/MilkyWay/Makefile               |   3 +-
+ tweak_sources/MilkyWay/Tweak.x                |  53 ++-
+ tweak_sources/MilkyWay/tests/Makefile         |  30 ++
+ tweak_sources/MilkyWay/tests/test_identity.c  |  97 +++++
+ tweak_sources/MilkyWay/tests/test_layout.c    |  95 +++++
+ .../MilkyWay/tests/test_model_policy.c        | 229 +++++++++++
+ 23 files changed, 1985 insertions(+), 39 deletions(-)
+ create mode 100644 tweak_sources/MilkyWay/Core/DuoCore.h
+ create mode 100644 tweak_sources/MilkyWay/Core/DuoLayout.h
+ create mode 100644 tweak_sources/MilkyWay/Core/DuoModel.h
+ create mode 100644 tweak_sources/MilkyWay/Core/DuoPolicy.h
+ create mode 100644 tweak_sources/MilkyWay/DUO_PHASE1.md
+ create mode 100644 tweak_sources/MilkyWay/DUO_PHASE1_CORRECTIONS.md
+ create mode 100644 tweak_sources/MilkyWay/DUO_PHASE1_REVISION2.md
+ create mode 100644 tweak_sources/MilkyWay/DuoCore.m
+ create mode 100644 tweak_sources/MilkyWay/DuoLayout.c
+ create mode 100644 tweak_sources/MilkyWay/DuoModel.c
+ create mode 100644 tweak_sources/MilkyWay/DuoPolicy.c
+ create mode 100644 tweak_sources/MilkyWay/tests/Makefile
+ create mode 100644 tweak_sources/MilkyWay/tests/test_identity.c
+ create mode 100644 tweak_sources/MilkyWay/tests/test_layout.c
+ create mode 100644 tweak_sources/MilkyWay/tests/test_model_policy.c
+
+diff --git a/tweak_sources/MilkyWay/Core/DuoCore.h b/tweak_sources/MilkyWay/Core/DuoCore.h
+new file mode 100644
+index 0000000..dde705e
+--- /dev/null
++++ b/tweak_sources/MilkyWay/Core/DuoCore.h
+@@ -0,0 +1,77 @@
++// DuoCore.h - window state and settings for MilkyWay's windows (Objective-C bridge to the Core/Duo*.c modules).
++// All calls are made on SpringBoard's main thread, where MilkyWay makes its window changes.
++//
++// Identity: a window is identified by its window key (returned by openWindowForBundleID:), never by its bundle id
++// alone, because MilkyWay can host several windows of one app. Scene identifiers are bound to the window key when
++// the window opens and unbound when it closes.
++//
++// Coordinates: every frame and pointer passed in is in the coordinate system of the container the window lives in
++// (MilkyWay's contentHolder, or the host window when there is none). Its bounds are the screen in SpringBoard's
++// orientation.
++#import <Foundation/Foundation.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import "DuoPolicy.h"
++
++NS_ASSUME_NONNULL_BEGIN
++
++@interface DuoCore : NSObject
++
+++ (instancetype)shared;
++
++// Settings, read from /var/mobile/Library/Preferences/com.duo.core.plist. Re-read every 5 s while windows are open:
++// a change of keepalive is delivered through keepAliveModeDidChange within that time.
++//   keepalive  (int)  0 = LEGACY (default, MilkyWay's behaviour), 1 = VISIBILITY
++//   multitask  (bool) default YES: remembered frames, snapping, moves clamped, focus on content tap.
++//                     Open/closed and shade state are always tracked: the policy needs them.
++@property (nonatomic, readonly) DuoKeepAliveMode keepAliveMode;
++@property (nonatomic, readonly) BOOL multitaskEnabled;
++
++// Called on the main thread when the keep-alive mode changes while windows are open.
++@property (nonatomic, copy, nullable) void (^keepAliveModeDidChange)(DuoKeepAliveMode mode);
++
++// The scene identifiers of an FBScene-like object (identifier and persistentIdentifier when they differ).
+++ (NSArray<NSString *> *)sceneIdentifiersForScene:(nullable id)scene;
++
++// A window of `bid` opens inside `bounds`. Returns its window key, or nil when the table is full. `frameOut` gets
++// the frame the window should use: the remembered one (clamped into the usable area) when it was closed before and
++// multitask is on, otherwise `defaultFrame`.
++- (nullable NSString *)openWindowForBundleID:(NSString *)bid
++                                    sceneIDs:(NSArray<NSString *> *)sceneIDs
++                                defaultFrame:(CGRect)defaultFrame
++                                      bounds:(CGRect)bounds
++                                    frameOut:(CGRect *)frameOut;
++
++// The window with `key` closes. `frame` is its expanded frame (for a shaded window: the one before shading).
++- (void)closeWindowKey:(NSString *)key frame:(CGRect)frame;
++
++// Call when a move, resize, maximise or snap has ended. A shaded window keeps its expanded size.
++- (void)setFrame:(CGRect)frame forKey:(NSString *)key;
++- (void)setMinimized:(BOOL)minimized forKey:(NSString *)key;
++- (void)focusKey:(NSString *)key;
++
++// Keeps a frame usable while it is moved: the title bar stays in the usable area, and part of the window stays on
++// screen horizontally. The size is not changed. `bounds` is the container's bounds.
++- (CGRect)reachableFrame:(CGRect)frame inBounds:(CGRect)bounds titleHeight:(CGFloat)titleHeight;
++
++// Keeps a frame inside the usable area while it is resized: never beyond the edges, never below minSize where it fits.
++- (CGRect)fittedFrame:(CGRect)frame inBounds:(CGRect)bounds titleHeight:(CGFloat)titleHeight minSize:(CGSize)minSize;
++
++// Resolves a scene or bundle identifier (see Core/DuoModel.h) to an open window and reports its state.
++- (BOOL)isOpenForIdentifier:(NSString *)identifier;
++- (BOOL)isMinimizedForIdentifier:(NSString *)identifier;
++
++// Phase 2 hook. Always YES until DuoSpaces provides the active space.
++- (BOOL)identifierIsInActiveSpace:(NSString *)identifier;
++
++// Bundle identifiers of the open windows. Used to start or stop the keep-alive timers (one per app).
++- (NSArray<NSString *> *)openWindowIdentifiers;
++
++// Snap target for a pointer released at `point` inside `bounds` (container coordinates). Orientation rules are in
++// Core/DuoLayout.h. NO when no snap applies or when multitask is off.
++- (BOOL)snapFrameForPoint:(CGPoint)point bounds:(CGRect)bounds outFrame:(CGRect *)outFrame;
++
++- (void)persist;
++
++@end
++
++NS_ASSUME_NONNULL_END
+diff --git a/tweak_sources/MilkyWay/Core/DuoLayout.h b/tweak_sources/MilkyWay/Core/DuoLayout.h
+new file mode 100644
+index 0000000..0086fa1
+--- /dev/null
++++ b/tweak_sources/MilkyWay/Core/DuoLayout.h
+@@ -0,0 +1,67 @@
++// DuoLayout.h - pure geometry for DuoCore / DuoMultitask (no Objective-C, no UIKit: unit-tested on any host).
++// Coordinates are points, origin top-left, in the coordinate system of the container the windows live in
++// (MilkyWay's contentHolder; its bounds are the screen in SpringBoard's orientation). Pointer positions are given
++// in that same system.
++//
++// Snap in Phase 1 (documented limitation, see DUO_PHASE1_CORRECTIONS.md):
++//   landscape (width > height): left band -> left half, right band -> right half, top band -> whole area
++//   portrait  (height >= width): top band -> whole area, bottom band -> lower half. No left/right snap.
++//   Quarters are not implemented. Splitting the space into two panes belongs to DuoSpaces (Phase 2).
++#ifndef DUO_LAYOUT_H
++#define DUO_LAYOUT_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct { double x, y, w, h; } DuoRect;
++
++typedef enum {
++    DUO_SNAP_NONE = 0,
++    DUO_SNAP_LEFT,    // landscape: left half
++    DUO_SNAP_RIGHT,   // landscape: right half
++    DUO_SNAP_FULL,    // whole usable area
++    DUO_SNAP_BOTTOM   // portrait: lower half
++} DuoSnap;
++
++// Largest sizes and coordinates accepted anywhere in the state. Anything beyond is treated as corrupt.
++#define DUO_MAX_DIM   10000.0
++#define DUO_MAX_COORD 100000.0
++
++DuoRect duo_rect_make(double x, double y, double w, double h);
++int     duo_rect_equal(DuoRect a, DuoRect b);            // within 0.5 pt
++int     duo_rect_contains(DuoRect r, double px, double py);
++int     duo_rect_valid(DuoRect r);
++int     duo_point_valid(double px, double py);
++int     duo_is_landscape(DuoRect area);
++
++// `bounds` minus `top_inset` from the top (the status bar). Invalid input gives a zero-size rect.
++DuoRect duo_usable_area(DuoRect bounds, double top_inset);
++
++// Half of `area`: index 0 = left (landscape) or top (portrait), 1 = right or bottom.
++DuoRect duo_half(DuoRect area, int index, int landscape);
++
++// Snap zone for a pointer in `area`, following the orientation rules above. `edge` is the band width in points.
++DuoSnap duo_snap_zone(DuoRect area, double px, double py, double edge);
++
++// Frame for a snap zone. Returns 0 for DUO_SNAP_NONE, 1 otherwise.
++int     duo_snap_frame(DuoRect area, DuoSnap zone, DuoRect *out);
++
++// Keeps a window inside `area`, at least min_w x min_h, never larger than `area`. Invalid `r` is replaced.
++DuoRect duo_clamp(DuoRect area, DuoRect r, double min_w, double min_h);
++
++// Keeps a window reachable while it is moved: its title bar (title_h tall) stays inside `area` and at least
++// min_visible points of it stay on screen horizontally. Size is never changed.
++DuoRect duo_reachable(DuoRect area, DuoRect r, double min_visible, double title_h);
++
++// Resizes from the origin of `r`, never beyond the edges of `area`: the size is capped to what fits and raised
++// to min_w x min_h when possible. The origin is not moved.
++DuoRect duo_fit_size(DuoRect area, DuoRect r, double min_w, double min_h);
++
++// Frame for the n-th new window: cascaded from the top-left of `area`, wrapping every 6 steps.
++DuoRect duo_cascade(DuoRect area, int index, double w, double h, double step);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/tweak_sources/MilkyWay/Core/DuoModel.h b/tweak_sources/MilkyWay/Core/DuoModel.h
+new file mode 100644
+index 0000000..970b178
+--- /dev/null
++++ b/tweak_sources/MilkyWay/Core/DuoModel.h
+@@ -0,0 +1,111 @@
++// DuoModel.h - the window table behind DuoCore (pure C, unit-tested).
++//
++// One record per window. A window has a key (unique in the table) and the bundle identifier of its app.
++// The first window of an app is keyed by its bundle identifier; further windows of the same app get
++// "bundle#2", "bundle#3", ... (MilkyWay does not refuse a second window for an app).
++//
++// Scene identifiers are bound explicitly to a window key (aliases). A lookup first uses those bindings, then the
++// exact key, then the bundle identifier, and only then a prefix match on the bundle identifier followed by a
++// separator (".", "-", ":", "_", "/", "|", " "). A plain substring never matches: "com.a" does not match "com.ab".
++//
++// Open records are windows on screen. Closed records keep their frame (layout memory) and are the only records
++// that may be dropped: never more than DUO_MAX_REMEMBERED of them, the most recently closed are kept.
++//
++// Persistence: "DUO3" header, then one line per record:
++//   key TAB bundle TAB x TAB y TAB w TAB h TAB minimized TAB z TAB open TAB seq NEWLINE
++// DUO2 (key only) and DUO1 are still read: the bundle is the key up to '#'.
++#ifndef DUO_MODEL_H
++#define DUO_MODEL_H
++
++#include <stddef.h>
++#include "DuoLayout.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define DUO_MAX_WINDOWS     32   // records held at most (open + remembered)
++#define DUO_MAX_REMEMBERED  24   // closed records kept; the least recently closed are dropped beyond this
++#define DUO_MAX_ALIASES     64   // scene identifiers bound at the same time
++#define DUO_ID_MAX          128
++#define DUO_SCENES_PER_WINDOW 4  // scene identifiers accepted for one window
++
++typedef struct {
++    char    key[DUO_ID_MAX];       // window key, unique
++    char    bundle[DUO_ID_MAX];    // bundle identifier of the app
++    DuoRect frame;                 // in the coordinate system of the window's container
++    int     minimized;             // 1 = shaded (only while open)
++    int     open;                  // 1 = on screen; 0 = closed, frame kept
++    int     z;                     // stacking order: larger is in front
++    unsigned long long seq;        // close order: larger = closed more recently; 0 while open
++} DuoWindowRec;
++
++typedef struct {
++    char scene[DUO_ID_MAX];
++    char key[DUO_ID_MAX];
++} DuoAlias;
++
++typedef struct {
++    DuoWindowRec win[DUO_MAX_WINDOWS];
++    int count;
++    DuoAlias alias[DUO_MAX_ALIASES];
++    int alias_count;
++    int next_z;
++    unsigned long long next_seq;
++} DuoModel;
++
++void duo_model_init(DuoModel *m);
++
++// Opens a window for `bundle`. If a closed window of the same app exists, the most recently closed one is reopened
++// with its remembered frame (the returned record reports it through *remembered). Otherwise a new record is made
++// with `frame`. `scenes` (may be NULL, count may be 0) are bound to the window. Returns the record index, or -1
++// for an invalid bundle or frame, or a full table with no closed record to drop.
++int  duo_model_open(DuoModel *m, const char *bundle, DuoRect frame,
++                    const char *const *scenes, int scene_count, int *remembered);
++
++// Closes the window with `key`: it stays as a closed record and its scene bindings are removed. 1 when found.
++int  duo_model_close(DuoModel *m, const char *key);
++
++// Closes every open window (after a respring, when none of them exists). The most recently focused window gets
++// the highest close order, so the layouts kept are the ones used last.
++void duo_model_close_all(DuoModel *m);
++
++// Drops the least recently closed records beyond DUO_MAX_REMEMBERED. Never drops an open record.
++void duo_model_prune_closed(DuoModel *m);
++
++// Forgets a record completely. 1 when removed.
++int  duo_model_remove(DuoModel *m, const char *key);
++
++int  duo_model_find(const DuoModel *m, const char *key);     // index or -1
++int  duo_model_open_count(const DuoModel *m);
++int  duo_model_closed_count(const DuoModel *m);
++
++// Scene bindings. bind returns 0 when the scene is already bound to another window, or the table is full.
++int  duo_model_bind_scene(DuoModel *m, const char *key, const char *scene);
++void duo_model_unbind_scene(DuoModel *m, const char *scene);
++int  duo_model_scene_count(const DuoModel *m, const char *key);
++
++// Resolves a scene or bundle identifier to a record index, following the rules at the top. Open windows win
++// over closed ones. Returns -1 when nothing matches.
++int  duo_model_find_for_identifier(const DuoModel *m, const char *identifier);
++
++// Setters refuse invalid frames (NaN, infinity, non-positive or oversized) and return 0.
++int  duo_model_set_frame(DuoModel *m, const char *key, DuoRect frame);
++int  duo_model_set_minimized(DuoModel *m, const char *key, int minimized);   // open windows only
++int  duo_model_focus(DuoModel *m, const char *key);                          // raises an open window
++
++// Index of the frontmost open window that is not shaded, or -1.
++int  duo_model_front(const DuoModel *m);
++
++// Writes the DUO3 text. Returns the number of bytes written, or -1 when buf is too small.
++int  duo_model_serialize(const DuoModel *m, char *buf, size_t cap);
++
++// Replaces the model with the parsed content (see the format above). Bad lines are skipped, duplicate keys
++// ignored, and the closed records are pruned to the limit. Returns the number of records loaded, or -1 for an
++// unknown header (the model is then empty).
++int  duo_model_parse(DuoModel *m, const char *text);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/tweak_sources/MilkyWay/Core/DuoPolicy.h b/tweak_sources/MilkyWay/Core/DuoPolicy.h
+new file mode 100644
+index 0000000..611a058
+--- /dev/null
++++ b/tweak_sources/MilkyWay/Core/DuoPolicy.h
+@@ -0,0 +1,51 @@
++// DuoPolicy.h - how hosted app scenes are kept in the foreground (pure logic, unit-tested).
++//
++// Every foreground decision in MilkyWay goes through duo_keepalive_force_foreground_ex: the FBScene
++// updateSettings hook, UIMutableApplicationSceneSettings deactivation, _UISceneHostingActivationStateHostComponent
++// and the periodic timer. Decisions therefore cannot disagree with each other.
++//
++// LEGACY is MilkyWay's original behaviour: every managed scene stays foreground, shaded or not, and a timer
++// re-asserts it every second. It is the default and the compatibility fallback.
++// VISIBILITY keeps in foreground only the managed windows that are shown and whose space is active, and runs
++// no timer.
++#ifndef DUO_POLICY_H
++#define DUO_POLICY_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef enum {
++    DUO_KEEPALIVE_LEGACY = 0,
++    DUO_KEEPALIVE_VISIBILITY = 1
++} DuoKeepAliveMode;
++
++// Any value other than 1 is LEGACY: an unknown or missing preference must never change behaviour.
++DuoKeepAliveMode duo_keepalive_mode_from_int(int value);
++
++// 1 when a periodic re-assertion timer is needed for this mode.
++int    duo_keepalive_uses_timer(DuoKeepAliveMode mode);
++
++// Period of that timer in seconds (LEGACY: 1.0, the value MilkyWay has always used; VISIBILITY: 0, no timer).
++double duo_keepalive_timer_interval(DuoKeepAliveMode mode);
++
++// What is known about one scene when a foreground decision is made.
++typedef struct {
++    int managed;       // the scene belongs to a MilkyWay window (LEGACY's test; may still match a closed app)
++    int open;          // a window for it is open on screen now
++    int minimized;     // that window is shaded
++    int space_active;  // its space is the active one. Always 1 until DuoSpaces (Phase 2) provides it.
++} DuoForegroundState;
++
++// 1 when the scene must be forced to foreground now.
++//   LEGACY:     managed -> 1, whatever the rest (exactly the old behaviour)
++//   VISIBILITY: managed && open && !minimized && space_active
++int    duo_keepalive_force_foreground_ex(DuoKeepAliveMode mode, DuoForegroundState state);
++
++// Compatibility form used before spaces existed: space_active = 1.
++int    duo_keepalive_force_foreground(DuoKeepAliveMode mode, int managed, int minimized);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/tweak_sources/MilkyWay/DUO_PHASE1.md b/tweak_sources/MilkyWay/DUO_PHASE1.md
+new file mode 100644
+index 0000000..565ca20
+--- /dev/null
++++ b/tweak_sources/MilkyWay/DUO_PHASE1.md
+@@ -0,0 +1,65 @@
++# Duo — Fase 1: DuoCore e DuoMultitask (sobre o MilkyWay)
++
++Base: MilkyWay como está no Jinsb. Nada foi removido: o comportamento padrão é o original.
++
++## O que mudou
++
++| arquivo | mudança |
++|---|---|
++| `Core/DuoLayout.h` / `DuoLayout.c` | geometria pura: metades, zonas de encaixe, limites, cascata. Sem UIKit. |
++| `Core/DuoPolicy.h` / `DuoPolicy.c` | política de manter apps em primeiro plano: `LEGACY` (padrão, igual ao MilkyWay) e `VISIBILITY`. |
++| `Core/DuoModel.h` / `DuoModel.c` | tabela de janelas (32 registros, 24 fechados lembrados): moldura, minimizada, aberta, ordem, ordem de fechamento; validação; formato `DUO2`. |
++| `Core/DuoCore.h` / `DuoCore.m` | ponte Objective-C: configurações, memória de layout, encaixe, persistência. |
++| `MWBackgrounderManager.m` | `shouldKeepForeground` passa pela política. Em `LEGACY` o resultado é idêntico ao anterior. |
++| `MWSceneHelper.m` | o timer de 1 s só é criado em `LEGACY`. O intervalo vem da política (1.0 em `LEGACY`). |
++| `Tweak.x` | ao abrir uma janela: recebe a moldura lembrada, se houver. |
++| `MWWindowView.m` | encaixe ao soltar a janela numa borda; memória de moldura ao fim de arraste e redimensionamento; minimizar e restaurar registrados; fechar preserva a moldura; tocar na barra registra o foco. |
++| `Makefile` | inclui os novos arquivos. |
++| `tests/` | testes unitários da geometria, do modelo e da política (C11, ASan, UBSan). |
++
++## Configuração
++
++Arquivo `/var/mobile/Library/Preferences/com.duo.core.plist` (opcional; ausente = padrão):
++
++| chave | tipo | padrão | efeito |
++|---|---|---|---|
++| `keepalive` | inteiro | `0` | `0` = LEGACY (comportamento atual do MilkyWay). `1` = VISIBILITY (sem timer; só janelas abertas, não minimizadas, em primeiro plano). Aplicado em todos os hooks de foreground. |
++| `multitask` | booleano | `true` | encaixe, memória de frame, foco ao tocar no conteúdo. Estado aberto/minimizado é sempre registrado. `false` = comportamento do MilkyWay nesses pontos. |
++
++Retorno ao comportamento antigo: `keepalive = 0` e `multitask = false`. As preferências são relidas a cada 5 s enquanto há janelas abertas; uma mudança de `keepalive` recria ou cancela os timers na hora.
++
++Ver `DUO_PHASE1_CORRECTIONS.md` para as correções desta revisão.
++
++## Como isso chega ao app
++
++O app não compila o Theos em tempo de execução. Ele inclui arquivos `.s` gerados por `tools/add_tweak.sh`, que exige macOS com Xcode e Theos (`logos.pl`). **Os `.s` em `jinsb/Tweaks/MilkyWay/` ainda são os antigos.** Para que estas mudanças entrem no app:
++
++    THEOS=~/theos tools/add_tweak.sh tweak_sources/MilkyWay MilkyWay
++
++Esse script só compila arquivos do topo da pasta, por isso os `.c` e `.m` do DuoCore ficam ao lado dos `MW*`, e os headers em `Core/`.
++
++## Testes
++
++    make -C tweak_sources/MilkyWay/tests
++
++Executa 2 suítes (layout; modelo + política) com `-Wall -Wextra -Werror -pedantic` e sanitizers. Todas passam.
++
++## O que foi verificado e o que não foi
++
++Verificado nesta etapa (no ambiente de desenvolvimento, sem iOS):
++- geometria, modelo, serialização e política: compilados e executados com testes;
++- balanceamento de delimitadores e declaração de todos os métodos de `DuoCore` usados nas chamadas.
++
++**Não verificado:**
++- compilação dos arquivos Objective-C e Logos contra o SDK do iPhone (não há SDK aqui);
++- comportamento no aparelho: encaixe, memória de moldura, minimizar e restaurar, troca de política.
++
++Por isso esta etapa ainda não está concluída do ponto de vista da sua definição de pronto. Ela precisa de compilação no macOS e de teste no iPhone 11.
++
++## Limitações conhecidas
++
++- **Minimizar para o dock** não foi feito: o dock é da Fase 4. A minimização atual (recolher para a barra de título) foi mantida e agora é registrada.
++- **Restaurar após respring** lembra a *posição* e o *estado*, mas não reabre os apps: o MilkyWay continua abrindo janelas só quando o usuário pede.
++- Em `VISIBILITY`, uma janela recolhida pode ser suspensa pelo sistema. Ao restaurar, `wakeUpScene` a traz de volta, mas o tempo de retomada não foi medido.
++- O encaixe usa coordenadas da janela de host, que coincidem com as da tela enquanto não há rotação do conteúdo. Em modos com rotação, o alvo precisa ser convertido para o `contentHolder`.
++- `DuoCore` assume o thread principal do SpringBoard, onde o MilkyWay já faz as mudanças de janela.
+diff --git a/tweak_sources/MilkyWay/DUO_PHASE1_CORRECTIONS.md b/tweak_sources/MilkyWay/DUO_PHASE1_CORRECTIONS.md
+new file mode 100644
+index 0000000..93bae50
+--- /dev/null
++++ b/tweak_sources/MilkyWay/DUO_PHASE1_CORRECTIONS.md
+@@ -0,0 +1,98 @@
++# Duo — Fase 1: relatório de correções
++
++Revisão corretiva da Fase 1 após auditoria. Arquitetura mantida (DuoLayout, DuoPolicy, DuoModel, DuoCore sobre o
++MilkyWay). Nada do MilkyWay original foi removido; LEGACY continua sendo o padrão e o comportamento de compatibilidade.
++`terminus` não foi tocado.
++
++## Problemas da auditoria e como foram resolvidos
++
++### 1. Recuperação do modelo após respring
++- **Problema:** registros de janelas da sessão anterior voltavam como abertos.
++- **Solução:** `DuoCore init` chama `duo_model_close_all`. Os frames são preservados; nenhuma janela é tratada como aberta.
++  Um app reaberto usa o frame guardado. Janelas minimizadas não voltam minimizadas (o estado de sombra só vale enquanto aberta).
++- **Testes:** `model_respring` (frames sobrevivem, nada aberto, reabertura usa o frame salvo).
++
++### 2. Política VISIBILITY em todos os mecanismos de foreground
++- **Problema:** `UIMutableApplicationSceneSettings setDeactivationReasons:` e
++  `_UISceneHostingActivationStateHostComponent setForeground:` ainda forçavam qualquer cena gerenciada, mesmo minimizada.
++  Além disso, `foregroundBundleIDs` nunca perde um app ao fechar a janela: em VISIBILITY um app fechado continuaria forçado.
++- **Solução:** um único método, `MWBackgrounderManager keepForegroundForIdentifier:exactSceneIDs:`, toma a decisão. Os três
++  hooks (`FBScene updateSettings`, `UIMutableApplicationSceneSettings`, `_UISceneHostingActivationStateHostComponent`)
++  chamam esse método. A decisão usa `duo_keepalive_force_foreground_ex` com `managed`, `open`, `minimized` e `space_active`.
++  Em LEGACY o resultado é o mesmo de antes: managed → forçado. Em VISIBILITY: managed && open && !minimized && space_active.
++  Sem janela aberta, nada é forçado.
++- **Testes:** `policy_tests` cobre as duas políticas, inclusive "app fechado" e "janela minimizada".
++
++### 3. Limite permanente de 16 aplicativos
++- **Problema:** registros nunca eram liberados.
++- **Solução:** `DUO_MAX_WINDOWS` = 32 registros no total. Só registros fechados são candidatos a remoção. Ao lotar,
++  sai o fechado há mais tempo (`seq` de fechamento). Além disso, no máximo `DUO_MAX_REMEMBERED` = 24 fechados são guardados.
++  Um app que volta reabre no layout mais recente.
++- **Testes:** `model_capacity_and_cleanup` (tabela cheia só de abertas recusa; fechados são removidos do mais antigo;
++  o layout de um app recente sobrevive a muitas outras janelas).
++
++### 4. Frames finais após maximizar e redimensionar por duplo toque
++- **Problema:** maximizar e o duplo toque no redimensionador não gravavam o frame final.
++- **Solução:** ambos gravam no `completion` da animação. Fechar grava o frame expandido (`prevFrame` se a janela estiver
++  minimizada), e não o frame encolhido da sombra.
++- **Problema adicional encontrado na revisão:** maximizar usava `screenBoundsForView`, que está em coordenadas de tela,
++  mas o resultado era aplicado no `superview` (contentHolder). Agora usa `superview.bounds`.
++
++### 5. Encaixe: orientação e sistemas de coordenadas
++- **Problema:** o ponteiro vinha em coordenadas de janela e a área em coordenadas de tela; em rotação elas divergem.
++- **Solução:** ponteiro e limites são obtidos no `superview` (o mesmo sistema dos frames):
++  `locationInView:self.superview` e `superview.bounds`. A área utilizável desconta a barra de status
++  (`duo_usable_area`). Metade esquerda/direita e tela inteira são calculadas nessa área.
++- **Ressalva:** os frames persistidos ficam no sistema do contentHolder. Se a orientação mudar entre sessões,
++  o frame lembrado é ajustado à área atual por `duo_clamp` ao reabrir. Não há conversão entre orientações.
++
++### 6. Política pronta para espaços (sem DuoSpaces)
++- **Solução:** `DuoForegroundState.space_active` e `DuoCore identifierIsInActiveSpace:`. Hoje sempre YES,
++  então nada muda. Na Fase 2, DuoSpaces só precisa responder essa função.
++- **Testes:** `space_active = 0` não força em VISIBILITY.
++
++### 7. Sincronização das preferências com os timers
++- **Problema:** mudar `keepalive` não criava nem removia timers.
++- **Solução:** enquanto há janelas abertas, o `DuoCore` relê as preferências a cada 5 s (timer próprio, criado só
++  quando há janela aberta e cancelado quando não há). Uma mudança de modo chama `keepAliveModeDidChange`, que executa
++  `syncKeepAliveTimersForOpenWindows`: VISIBILITY cancela todos os timers; LEGACY cria um timer por janela aberta
++  e cancela os de janelas fechadas.
++- **Ressalva:** o timer de acompanhamento de display (`mw_displayTimer`) não depende de preferência e não foi alterado.
++
++### 8. Validação dos valores geométricos do arquivo de estado
++- **Problema:** NaN, infinito e dimensões inválidas podiam entrar do arquivo.
++- **Solução:** `duo_rect_valid` rejeita NaN, infinito, dimensões ≤ 0, dimensões > 10000 e coordenadas > 100000.
++  Valida no parse, em `duo_model_add`, em `duo_model_set_frame` e em `duo_clamp`. Linhas inválidas são ignoradas.
++  Um arquivo com mais registros que o limite é cortado no limite.
++- **Testes:** `model_rejects_bad_state` e `layout` (NaN, inf, tamanhos zero e negativos, oversize).
++
++## Foco ao tocar no conteúdo
++- **Problema:** o foco só mudava pela barra de título.
++- **Solução:** um `UITapGestureRecognizer` na própria janela, com `cancelsTouchesInView = NO`, `delaysTouchesBegan = NO`
++  e `delaysTouchesEnded = NO`. O toque chega ao app normalmente e, além disso, traz a janela para frente.
++  Desligado junto com `multitask`.
++
++## Outras correções encontradas na revisão
++- Janelas fechadas ficavam na lista de `foregroundBundleIDs`, e VISIBILITY as forçava (corrigido com `open`).
++- `setFrame` de uma janela sombreada gravaria a altura reduzida; agora mantém o tamanho expandido e só atualiza a posição.
++- `multitask = false` deixava o estado de sombra desatualizado; o estado (aberto, minimizado) agora é sempre registrado,
++  e a preferência controla só frames, encaixe e foco.
++- Foi acrescentada a declaração `syncKeepAliveTimersForOpenWindows` no header (sem ela, a chamada seria a um método
++  não declarado).
++
++## Testes
++Duas suítes C, com `-Wall -Wextra -Werror -pedantic` e sanitizers:
++- `test_layout`: 40 checks;
++- `test_model_policy`: 200 checks.
++Execução: `make -C tweak_sources/MilkyWay/tests`.
++
++Dois erros foram encontrados e corrigidos na própria bateria de testes durante a revisão: includes que dependiam do diretório
++de compilação (corrigidos com includes relativos dentro de `Core/`) e uma expectativa de eviction que não preenchia a
++tabela antes de testar (corrigida). Nenhum dos dois era defeito do código de produção.
++
++## Não verificado
++- Compilação dos arquivos Objective-C e Logos contra o SDK do iPhone. Este ambiente não tem o SDK nem o clang do iOS.
++  Foram feitas apenas checagens estruturais: balanceamento de delimitadores e declaração de todos os métodos usados.
++- Comportamento no aparelho: foco ao tocar no conteúdo, encaixe com rotação, troca de modo sem respring, reabertura após respring.
++- O custo do timer de 5 s e do timer de keep-alive em LEGACY não foi medido.
++- Ainda não há a regeneração dos `.s` com `tools/add_tweak.sh` (exige macOS).
+diff --git a/tweak_sources/MilkyWay/DUO_PHASE1_REVISION2.md b/tweak_sources/MilkyWay/DUO_PHASE1_REVISION2.md
+new file mode 100644
+index 0000000..f3c3cc1
+--- /dev/null
++++ b/tweak_sources/MilkyWay/DUO_PHASE1_REVISION2.md
+@@ -0,0 +1,178 @@
++# Duo — Fase 1: revisão corretiva 2 (fechamento técnico)
++
++Escopo: fechar a Fase 1 sem iniciar DuoSpaces, DuoGestures ou qualquer outra fase. Não houve reescrita da arquitetura,
++nem alteração de terminus, nem remoção de funcionalidade do MilkyWay. LEGACY segue como padrão.
++
++## Resultados dos testes (executados neste ambiente)
++
++Comando: `make -C tweak_sources/MilkyWay/tests test`
++
++    cc -std=c11 -Wall -Wextra -Werror -pedantic -g ...   (os três suítes)
++    ./test_layout           -> layout: 44 checks passed
++    ./test_model_policy     -> model + policy: 132 checks passed
++    ./test_identity         -> identity: 34 checks passed
++    total: 210 verificações, 0 falhas (exit 0)
++
++Compilação com AddressSanitizer e UBSan: `make -C tweak_sources/MilkyWay/tests asan`
++- binários instrumentados (símbolos `__asan_` presentes em cada um: 20, 22 e 22);
++- execução: 44, 132 e 34 verificações passam, sem relatório de erro do sanitizer (exit 0).
++
++Atenção: esta execução foi feita neste ambiente. A falha de carregamento do runtime que apareceu na sua execução
++não foi reproduzida aqui e não foi explicada. Se ela persistir no seu ambiente, o resultado de ASan aqui não o substitui.
++
++Código de produção (DuoLayout.c, DuoModel.c, DuoPolicy.c) compila sem avisos com `-Werror -pedantic`.
++
++Verificação estrutural dos arquivos Objective-C/Logos alterados: balanceamento de `{}`, `()`, `[]` em
++DuoCore.m, Tweak.x, MWWindowView.m/.h, MWBackgrounderManager.m/.h, MWSceneHelper.m/.h, Core/DuoCore.h;
++todos os métodos de DuoCore chamados estão declarados.
++
++**Não houve compilação Objective-C/Logos contra o SDK do iOS.** Este ambiente não tem o SDK, o clang do iOS nem o Theos.
++
++## Problemas tratados
++
++### 1. Associação Scene ID → janela (identidade)
++
++Antes: `isOpenForIdentifier` e `isMinimizedForIdentifier` usavam `containsString` sobre bundle IDs, e o registro era
++indexado só pelo bundle. O MilkyWay não impede uma segunda janela do mesmo app (`isWindowed` nunca é consultado),
++então as duas janelas compartilhavam um estado.
++
++Agora:
++- cada janela tem uma **chave** própria: o bundle ID para a primeira, `bundle#2`, `bundle#3`, … para as seguintes;
++- o Scene ID é **ligado explicitamente** à chave na abertura (`duo_model_open`, com `identifier` e `persistentIdentifier`
++  quando diferentes) e **desligado** no fechamento (`duo_model_close`);
++- a resolução (`duo_model_find_for_identifier`) segue esta ordem:
++  1. alias explícito (Scene ID ligado);
++  2. chave exata (`bundle#n` sempre; o bundle puro só se for a única janela aberta do app);
++  3. bundle exato, somente se houver exatamente uma janela aberta;
++  4. prefixo do bundle seguido de separador (`-`, `:`, `_`, `/`, `|`, `#`, espaço), o bundle mais longo ganha.
++- **ponto não presumido:** `.` não é separador. `com.apple` não resolve `com.apple.Maps`.
++- identificadores ambíguos (duas janelas do mesmo app sem alias) não resolvem para nenhuma delas.
++- ao fechar, todos os aliases da janela são removidos; ao reabrir, a mesma janela recebe novos aliases.
++- `MWBackgrounderManager` continua reconhecendo Scene IDs exatos e por contenção onde reconhecia antes: a regra
++  de "gerenciado" não mudou. A decisão de foreground agora usa o estado resolvido pela identidade.
++
++**Limitação:** um Scene ID que não contém o bundle e não foi ligado a nenhuma janela não é resolvido. Em VISIBILITY essa
++cena não é forçada. Esse é o caso que precisa de teste no aparelho para ver se o iOS usa identificadores diferentes
++nos dois caminhos (FBScene e _UISceneHostingActivationStateHostComponent).
++
++Testes: `test_identity` (34 verificações): Scene ID que contém o bundle, que não contém, prefixo sem separador
++(`com.a` × `com.ab`), múltiplas cenas do mesmo app, ambiguidade, desligamento ao fechar, religação.
++
++### 2. Limite de registros fechados em todos os caminhos
++
++Antes: `duo_model_close` aplicava o limite, mas `close_all` e o parse não.
++
++Agora:
++- `duo_model_close_all` fecha na ordem da pilha (de trás para frente), então a janela da frente recebe a maior
++  ordem de fechamento; em seguida aplica o limite (`duo_model_prune_closed`);
++- `duo_model_parse` aplica o limite ao final;
++- ao carregar um arquivo maior que a tabela, um registro fechado mais recente **substitui** o mais antigo, em vez de
++  ser descartado. Registros abertos nunca são substituídos. No DUO1, sem ordem de fechamento, a ordem das linhas é a recência;
++- o limite de 24 fechados é respeitado; os 24 mais recentes são preservados.
++
++Testes: 32 janelas abertas antes de `close_all` (24 restam, a da frente é preservada); mistura de 5 abertas e 20 fechadas
++(as 5 abertas permanecem, 24 fechados restam); arquivo DUO2 e DUO1 com 40 fechados (restam os 24 mais recentes);
++arquivo DUO3 com mais de 32 abertas (carrega 32, sem excluir abertas).
++
++### 3. Limites de arraste e redimensionamento
++
++Antes: o arraste movia o centro sem limite, e o redimensionamento aceitava qualquer tamanho.
++
++Agora:
++- **arraste** (`MWWindowView titleBarPanAction`): o frame desejado passa por `duo_reachable`: a barra de título
++  permanece na área utilizável (abaixo da barra de status), e pelo menos 44 pt da janela permanecem na tela no sentido
++  horizontal. O tamanho não muda. O deslocamento do toque é preservado, então não há salto visual; a janela só para
++  quando o ponteiro sai da área;
++- **redimensionamento** (`sizeChangePan`): `duo_fit_size` limita o tamanho às bordas do contêiner e não move a origem.
++  Mínimo 100×60 quando cabe;
++- **duplo toque** no redimensionador: o tamanho alvo também passa por `fittedFrame`;
++- **maximizar** continua usando o contêiner inteiro (comportamento original), com persistência;
++- todos os limites são aplicados **antes** de persistir o frame (`setFrame:forKey:` recebe o frame já limitado);
++- com `multitask = false`, o caminho antigo do MilkyWay é mantido (`self.center = …`, `self.frame = …`).
++
++Testes (`test_layout`): arraste além de cada uma das quatro bordas; movimento com coordenadas não finitas;
++redimensionamento além das bordas; tamanhos abaixo do mínimo; frames inválidos (NaN, infinito, zero, negativo);
++restauração de frame fora da área (`duo_clamp`) e de frame maior que a área.
++
++### 4. Snap e orientação
++
++Comportamento da Fase 1 **documentado**, com uma mudança deliberada:
++
++| zona | paisagem (largura > altura) | retrato |
++|---|---|---|
++| borda esquerda | metade esquerda | nenhum |
++| borda direita | metade direita | nenhum |
++| borda superior | tela inteira | tela inteira |
++| borda inferior | nenhum | metade inferior |
++
++- **Mudança:** no retrato, o encaixe esquerda/direita deixou de existir. Antes, produzia uma faixa estreita de
++  207 pt de largura, que não tinha uso. Essa é uma decisão de comportamento que precisa de confirmação sua.
++- Quartos **não** são implementados, e não há suporte declarado a eles.
++- A divisão de espaços em dois painéis pertence a DuoSpaces (Fase 2). A interface de integração é
++  `duo_snap_zone`/`duo_snap_frame` (sem dependência de espaços) e `identifierIsInActiveSpace:`, que hoje retorna YES.
++
++Testes (`test_layout`): zonas em paisagem e em retrato, banda inferior, faixa da barra de status, e as molduras de cada zona.
++
++### 5. Ordem de foco
++
++Não persistida, como documentado na revisão anterior. Não foi implementada persistência adicional.
++Foco ao tocar no conteúdo continua funcionando em memória e não cancela o toque do app.
++
++## Arquivos alterados e justificativa
++
++| arquivo | alteração |
++|---|---|
++| `Core/DuoLayout.h`, `DuoLayout.c` | zona de encaixe por orientação; `DUO_SNAP_BOTTOM`; `duo_reachable` (arraste); `duo_fit_size` (redimensionamento); `duo_is_landscape`. |
++| `Core/DuoModel.h`, `DuoModel.c` | janela por chave; alias de Scene ID; resolução de identidade; limite de fechados em close_all e parse; formato DUO3 (lê DUO2 e DUO1). |
++| `Core/DuoPolicy.h`, `DuoPolicy.c` | sem alteração de regra nesta revisão; testes passaram a cobrir o caso de janela fechada. |
++| `Core/DuoCore.h`, `DuoCore.m` | API por chave; ligação de Scene IDs na abertura e remoção no fechamento; `reachableFrame`/`fittedFrame`; persistência que cresce o buffer em vez de truncar. |
++| `MWWindowView.h` | propriedade `duoWindowKey`. |
++| `MWWindowView.m` | arraste, redimensionamento e duplo toque com limites; todas as chamadas usam a chave da janela; fechamento por chave. |
++| `Tweak.x` | abertura da janela recebe a chave e os Scene IDs (`sceneIdentifiersForScene`). |
++| `MWBackgrounderManager.m/.h`, `MWSceneHelper.m/.h` | sem mudança de regra nesta revisão (já centralizadas na correção anterior). |
++| `tests/test_layout.c`, `test_model_policy.c`, `test_identity.c`, `Makefile` | regressão dos itens acima; alvo `asan`. |
++| `DUO_PHASE1_REVISION2.md` | este relatório. |
++
++## Como aplicar e gerar o pacote Jinsb
++
++Aplicar o patch incremental sobre o commit `78a3a5c` (correção 1):
++
++    cd /caminho/do/jinsb
++    git apply --check 0003-Phase-1-revision2.patch
++    git am 0003-Phase-1-revision2.patch          # ou: git apply 0003-Phase-1-revision2.patch
++
++Testes (no host, qualquer compilador C11):
++
++    make -C tweak_sources/MilkyWay/tests test
++    make -C tweak_sources/MilkyWay/tests asan    # opcional
++
++Gerar o pacote (exige macOS, Xcode e Theos):
++
++    export THEOS=~/theos
++    tools/add_tweak.sh tweak_sources/MilkyWay MilkyWay     # regenera jinsb/Tweaks/MilkyWay/*.s
++    ./build.sh                                              # TEAM=... BID=... se necessário
++
++`add_tweak.sh` compila só os arquivos do topo de `tweak_sources/MilkyWay` (`*.m`, `*.x`, `*.c`). Os headers de `Core/`
++são encontrados por `-I` e por includes relativos. Se o script falhar, a saída de erro é a informação necessária.
++
++## Limitações que dependem de compilação ou de dispositivo
++
++Compilação (não verificada):
++- os arquivos Objective-C e Logos (DuoCore.m, MWWindowView.m, MWBackgrounderManager.m, MWSceneHelper.m, Tweak.x);
++- o `add_tweak.sh` com os novos `.c`.
++
++Dispositivo (não verificado):
++- Scene IDs que o iOS usa em FBScene e em `_UISceneHostingActivationStateHostComponent` (se diferem, a resolução precisa ser conferida);
++- VISIBILITY com duas janelas do mesmo app;
++- arraste até as bordas, redimensionamento e encaixe com o contêiner real;
++- reabertura após respring com frames salvos;
++- foco ao tocar no conteúdo sem cancelar o toque do app;
++- custo dos timers: o de 5 s (preferências) e o de keep-alive em LEGACY.
++
++Limitações conhecidas que não são corrigidas nesta fase:
++- em LEGACY, o keep-alive é um timer por **bundle**; com duas janelas do mesmo app, só a primeira cena é reafirmada
++  pelo timer. Esse comportamento é do MilkyWay original e não foi alterado (LEGACY preservado);
++- a lista `foregroundBundleIDs` do MilkyWay continua sem limpeza ao fechar em LEGACY, pelo mesmo motivo;
++- a ordem de foco não é persistida;
++- frames persistidos ficam no sistema do contêiner; a orientação entre sessões não é convertida, apenas o frame
++  é trazido para a área atual ao reabrir.
+diff --git a/tweak_sources/MilkyWay/DuoCore.m b/tweak_sources/MilkyWay/DuoCore.m
+new file mode 100644
+index 0000000..964912b
+--- /dev/null
++++ b/tweak_sources/MilkyWay/DuoCore.m
+@@ -0,0 +1,233 @@
++// DuoCore.m - see Core/DuoCore.h. Window table and settings for MilkyWay. Geometry, identity and policy live in
++// Core/Duo*.c and are unit-tested there (make -C tweak_sources/MilkyWay/tests).
++#import <UIKit/UIKit.h>
++#include <stdlib.h>
++#include <math.h>
++#import "Core/DuoCore.h"
++#import "Core/DuoModel.h"
++#import "Core/DuoLayout.h"
++#import "Core/DuoPolicy.h"
++
++#define DUO_PREFS_PLIST @"/var/mobile/Library/Preferences/com.duo.core.plist"
++#define DUO_STATE_FILE  @"/var/mobile/Library/Preferences/com.duo.core.state"
++#define DUO_SNAP_EDGE   24.0     // points from an edge that count as a snap zone
++#define DUO_PREFS_TTL   5.0      // seconds a settings read stays valid
++#define DUO_MIN_W       100.0    // smallest window the restore path produces
++#define DUO_MIN_H       44.0
++
++static DuoRect DuoRectFromCG(CGRect r) { return duo_rect_make(r.origin.x, r.origin.y, r.size.width, r.size.height); }
++static CGRect CGRectFromDuo(DuoRect r) { return CGRectMake(r.x, r.y, r.w, r.h); }
++
++static CGFloat DuoStatusBarHeight(void) {
++    CGFloat h = [UIApplication sharedApplication].statusBarFrame.size.height;
++    return (isfinite(h) && h > 0) ? h : 0;
++}
++
++@implementation DuoCore {
++    DuoModel _model;
++    NSDictionary *_prefs;
++    CFAbsoluteTime _prefsTime;
++    DuoKeepAliveMode _lastMode;
++    dispatch_source_t _pollTimer;
++}
++
+++ (instancetype)shared {
++    static DuoCore *core;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ core = [[DuoCore alloc] init]; });
++    return core;
++}
++
++- (instancetype)init {
++    if ((self = [super init])) {
++        duo_model_init(&_model);
++        NSString *text = [NSString stringWithContentsOfFile:DUO_STATE_FILE encoding:NSUTF8StringEncoding error:nil];
++        if (text) duo_model_parse(&_model, text.UTF8String);
++        // After a respring none of the remembered windows exists: keep their frames, close them all.
++        duo_model_close_all(&_model);
++        _lastMode = self.keepAliveMode;
++    }
++    return self;
++}
++
+++ (NSArray<NSString *> *)sceneIdentifiersForScene:(nullable id)scene {
++    if (!scene) return @[];
++    NSMutableArray *ids = [NSMutableArray array];
++    if ([scene respondsToSelector:@selector(identifier)]) {
++        id v = [scene identifier];
++        if ([v isKindOfClass:NSString.class] && [v length]) [ids addObject:v];
++    }
++    if ([scene respondsToSelector:@selector(persistentIdentifier)]) {
++        id v = [scene persistentIdentifier];
++        if ([v isKindOfClass:NSString.class] && [v length] && ![ids containsObject:v]) [ids addObject:v];
++    }
++    return ids;
++}
++
++#pragma mark - Settings
++
++- (NSDictionary *)prefs {
++    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
++    if (!_prefs || now - _prefsTime > DUO_PREFS_TTL) {
++        _prefs = [NSDictionary dictionaryWithContentsOfFile:DUO_PREFS_PLIST] ?: @{};
++        _prefsTime = now;
++    }
++    return _prefs;
++}
++
++- (DuoKeepAliveMode)keepAliveMode {
++    return duo_keepalive_mode_from_int([self.prefs[@"keepalive"] intValue]);
++}
++
++- (BOOL)multitaskEnabled {
++    id value = self.prefs[@"multitask"];
++    return value ? [value boolValue] : YES;
++}
++
++// Re-reads the settings while windows are open and reports a change of keep-alive mode.
++- (void)pollSettings {
++    _prefsTime = 0;
++    DuoKeepAliveMode mode = self.keepAliveMode;
++    if (mode == _lastMode) return;
++    _lastMode = mode;
++    void (^handler)(DuoKeepAliveMode) = self.keepAliveModeDidChange;
++    if (handler) handler(mode);
++}
++
++- (void)updatePollTimer {
++    BOOL needed = duo_model_open_count(&_model) > 0;
++    if (needed && !_pollTimer) {
++        _pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++        dispatch_source_set_timer(_pollTimer, dispatch_time(DISPATCH_TIME_NOW, DUO_PREFS_TTL * NSEC_PER_SEC),
++                                  DUO_PREFS_TTL * NSEC_PER_SEC, NSEC_PER_SEC / 2);
++        __weak DuoCore *weakSelf = self;
++        dispatch_source_set_event_handler(_pollTimer, ^{ [weakSelf pollSettings]; });
++        dispatch_resume(_pollTimer);
++    } else if (!needed && _pollTimer) {
++        dispatch_source_cancel(_pollTimer);
++        _pollTimer = nil;
++    }
++}
++
++#pragma mark - Windows
++
++- (NSString *)openWindowForBundleID:(NSString *)bid
++                           sceneIDs:(NSArray<NSString *> *)sceneIDs
++                       defaultFrame:(CGRect)defaultFrame
++                             bounds:(CGRect)bounds
++                           frameOut:(CGRect *)frameOut {
++    if (frameOut) *frameOut = defaultFrame;
++    if (!bid.length) return nil;
++
++    const char *scenes[DUO_SCENES_PER_WINDOW];
++    int count = 0;
++    for (NSString *s in sceneIDs) {
++        if (count >= DUO_SCENES_PER_WINDOW) break;
++        scenes[count++] = s.UTF8String;
++    }
++    int remembered = 0;
++    int i = duo_model_open(&_model, bid.UTF8String, DuoRectFromCG(defaultFrame), scenes, count, &remembered);
++    if (i < 0) return nil;                           // invalid id or frame, or table full of open windows
++    [self updatePollTimer];
++
++    if (remembered && self.multitaskEnabled && frameOut) {
++        // A closed window comes back where it was, brought inside the usable area in case the screen changed.
++        DuoRect area = duo_usable_area(DuoRectFromCG(bounds), DuoStatusBarHeight());
++        *frameOut = CGRectFromDuo(duo_clamp(area, _model.win[i].frame, DUO_MIN_W, DUO_MIN_H));
++    }
++    return [NSString stringWithUTF8String:_model.win[i].key];
++}
++
++- (void)closeWindowKey:(NSString *)key frame:(CGRect)frame {
++    if (!key.length) return;
++    if (self.multitaskEnabled) duo_model_set_frame(&_model, key.UTF8String, DuoRectFromCG(frame));
++    duo_model_close(&_model, key.UTF8String);       // also removes the scene bindings of this window
++    [self updatePollTimer];
++    [self persist];
++}
++
++- (void)setFrame:(CGRect)frame forKey:(NSString *)key {
++    if (!key.length || !self.multitaskEnabled) return;
++    int i = duo_model_find(&_model, key.UTF8String);
++    if (i < 0) return;
++    DuoRect next = DuoRectFromCG(frame);
++    if (_model.win[i].minimized) {                   // shaded: keep the expanded size, take only the position
++        next.w = _model.win[i].frame.w;
++        next.h = _model.win[i].frame.h;
++    }
++    if (duo_model_set_frame(&_model, key.UTF8String, next)) [self persist];
++}
++
++- (void)setMinimized:(BOOL)minimized forKey:(NSString *)key {
++    if (!key.length) return;
++    if (duo_model_set_minimized(&_model, key.UTF8String, minimized)) [self persist];
++}
++
++- (void)focusKey:(NSString *)key {
++    if (!key.length || !self.multitaskEnabled) return;
++    duo_model_focus(&_model, key.UTF8String);       // stacking order is kept in memory only
++}
++
++- (CGRect)reachableFrame:(CGRect)frame inBounds:(CGRect)bounds titleHeight:(CGFloat)titleHeight {
++    DuoRect area = duo_usable_area(DuoRectFromCG(bounds), DuoStatusBarHeight());
++    return CGRectFromDuo(duo_reachable(area, DuoRectFromCG(frame), 44, titleHeight));
++}
++
++- (CGRect)fittedFrame:(CGRect)frame inBounds:(CGRect)bounds titleHeight:(CGFloat)titleHeight minSize:(CGSize)minSize {
++    DuoRect area = duo_usable_area(DuoRectFromCG(bounds), DuoStatusBarHeight());
++    DuoRect reach = duo_reachable(area, DuoRectFromCG(frame), 44, titleHeight);
++    return CGRectFromDuo(duo_fit_size(area, reach, minSize.width, minSize.height));
++}
++
++- (BOOL)isOpenForIdentifier:(NSString *)identifier {
++    int i = identifier.length ? duo_model_find_for_identifier(&_model, identifier.UTF8String) : -1;
++    return i >= 0 && _model.win[i].open;
++}
++
++- (BOOL)isMinimizedForIdentifier:(NSString *)identifier {
++    int i = identifier.length ? duo_model_find_for_identifier(&_model, identifier.UTF8String) : -1;
++    return i >= 0 && _model.win[i].open && _model.win[i].minimized;
++}
++
++- (BOOL)identifierIsInActiveSpace:(NSString *)identifier {
++    return YES;                                      // one space until DuoSpaces (Phase 2)
++}
++
++- (NSArray<NSString *> *)openWindowIdentifiers {
++    NSMutableArray *bundles = [NSMutableArray array];
++    for (int i = 0; i < _model.count; i++) {
++        if (!_model.win[i].open) continue;
++        NSString *b = [NSString stringWithUTF8String:_model.win[i].bundle];
++        if (![bundles containsObject:b]) [bundles addObject:b];
++    }
++    return bundles;
++}
++
++- (BOOL)snapFrameForPoint:(CGPoint)point bounds:(CGRect)bounds outFrame:(CGRect *)outFrame {
++    if (!outFrame || !self.multitaskEnabled) return NO;
++    DuoRect area = duo_usable_area(DuoRectFromCG(bounds), DuoStatusBarHeight());
++    DuoSnap zone = duo_snap_zone(area, point.x, point.y, DUO_SNAP_EDGE);
++    DuoRect target;
++    if (!duo_snap_frame(area, zone, &target)) return NO;
++    *outFrame = CGRectFromDuo(target);
++    return YES;
++}
++
++// The text is written in full or not at all: the buffer grows until it fits, so a long table is never cut.
++- (void)persist {
++    size_t cap = 8192;
++    for (int attempt = 0; attempt < 4; attempt++, cap *= 4) {
++        char *buf = malloc(cap);
++        if (!buf) return;
++        int n = duo_model_serialize(&_model, buf, cap);
++        if (n >= 0) {
++            NSString *text = [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding];
++            free(buf);
++            if (text) [text writeToFile:DUO_STATE_FILE atomically:YES encoding:NSUTF8StringEncoding error:nil];
++            return;
++        }
++        free(buf);
++    }
++}
++
++@end
+diff --git a/tweak_sources/MilkyWay/DuoLayout.c b/tweak_sources/MilkyWay/DuoLayout.c
+new file mode 100644
+index 0000000..c9d17a1
+--- /dev/null
++++ b/tweak_sources/MilkyWay/DuoLayout.c
+@@ -0,0 +1,116 @@
++// DuoLayout.c - see DuoLayout.h
++#include <math.h>
++#include "Core/DuoLayout.h"
++
++static double dmax(double a, double b) { return a > b ? a : b; }
++static double dmin(double a, double b) { return a < b ? a : b; }
++
++DuoRect duo_rect_make(double x, double y, double w, double h) {
++    DuoRect r = { x, y, w, h };
++    return r;
++}
++
++int duo_rect_equal(DuoRect a, DuoRect b) {
++    return fabs(a.x - b.x) < 0.5 && fabs(a.y - b.y) < 0.5 && fabs(a.w - b.w) < 0.5 && fabs(a.h - b.h) < 0.5;
++}
++
++int duo_rect_contains(DuoRect r, double px, double py) {
++    return px >= r.x && py >= r.y && px <= r.x + r.w && py <= r.y + r.h;
++}
++
++int duo_point_valid(double px, double py) {
++    return isfinite(px) && isfinite(py) && fabs(px) <= DUO_MAX_COORD && fabs(py) <= DUO_MAX_COORD;
++}
++
++int duo_rect_valid(DuoRect r) {
++    return duo_point_valid(r.x, r.y) && isfinite(r.w) && isfinite(r.h) &&
++           r.w > 0 && r.h > 0 && r.w <= DUO_MAX_DIM && r.h <= DUO_MAX_DIM;
++}
++
++int duo_is_landscape(DuoRect area) {
++    return area.w > area.h;
++}
++
++DuoRect duo_usable_area(DuoRect bounds, double top_inset) {
++    if (!duo_rect_valid(bounds) || !isfinite(top_inset) || top_inset < 0) return duo_rect_make(0, 0, 0, 0);
++    if (top_inset >= bounds.h) return duo_rect_make(0, 0, 0, 0);
++    return duo_rect_make(bounds.x, bounds.y + top_inset, bounds.w, bounds.h - top_inset);
++}
++
++DuoRect duo_half(DuoRect area, int index, int landscape) {
++    int second = index != 0;
++    if (landscape) {
++        double half = area.w / 2.0;
++        return duo_rect_make(area.x + (second ? half : 0.0), area.y, half, area.h);
++    }
++    double half = area.h / 2.0;
++    return duo_rect_make(area.x, area.y + (second ? half : 0.0), area.w, half);
++}
++
++DuoSnap duo_snap_zone(DuoRect area, double px, double py, double edge) {
++    if (!duo_rect_valid(area) || !duo_point_valid(px, py) || !isfinite(edge) || edge <= 0) return DUO_SNAP_NONE;
++    if (!duo_rect_contains(area, px, py)) return DUO_SNAP_NONE;
++    if (duo_is_landscape(area)) {
++        if (px - area.x <= edge) return DUO_SNAP_LEFT;
++        if (area.x + area.w - px <= edge) return DUO_SNAP_RIGHT;
++        if (py - area.y <= edge) return DUO_SNAP_FULL;
++        return DUO_SNAP_NONE;
++    }
++    if (py - area.y <= edge) return DUO_SNAP_FULL;
++    if (area.y + area.h - py <= edge) return DUO_SNAP_BOTTOM;
++    return DUO_SNAP_NONE;
++}
++
++int duo_snap_frame(DuoRect area, DuoSnap zone, DuoRect *out) {
++    if (!out || !duo_rect_valid(area)) return 0;
++    switch (zone) {
++        case DUO_SNAP_LEFT:   *out = duo_half(area, 0, 1); return 1;
++        case DUO_SNAP_RIGHT:  *out = duo_half(area, 1, 1); return 1;
++        case DUO_SNAP_BOTTOM: *out = duo_half(area, 1, 0); return 1;
++        case DUO_SNAP_FULL:   *out = area; return 1;
++        default:              return 0;
++    }
++}
++
++DuoRect duo_clamp(DuoRect area, DuoRect r, double min_w, double min_h) {
++    if (!duo_rect_valid(area)) return duo_rect_make(0, 0, 0, 0);
++    if (!duo_rect_valid(r)) r = duo_rect_make(area.x, area.y, min_w, min_h);
++    double w = dmin(dmax(r.w, min_w), area.w);
++    double h = dmin(dmax(r.h, min_h), area.h);
++    double x = dmin(dmax(r.x, area.x), area.x + area.w - w);
++    double y = dmin(dmax(r.y, area.y), area.y + area.h - h);
++    return duo_rect_make(x, y, w, h);
++}
++
++DuoRect duo_reachable(DuoRect area, DuoRect r, double min_visible, double title_h) {
++    if (!duo_rect_valid(area)) return duo_rect_make(0, 0, 0, 0);
++    if (!duo_rect_valid(r)) r = duo_rect_make(area.x, area.y, dmin(120.0, area.w), dmin(60.0, area.h));
++    if (!isfinite(min_visible) || min_visible < 0) min_visible = 0;
++    if (!isfinite(title_h) || title_h < 0) title_h = 0;
++    double w = dmin(r.w, area.w), h = dmin(r.h, area.h);
++    double min_x = area.x + min_visible - w;
++    double max_x = area.x + area.w - min_visible;
++    if (min_x > max_x) min_x = max_x;
++    double x = dmin(dmax(r.x, min_x), max_x);
++    double max_y = dmax(area.y, area.y + area.h - title_h);
++    double y = dmin(dmax(r.y, area.y), max_y);
++    return duo_rect_make(x, y, w, h);
++}
++
++DuoRect duo_fit_size(DuoRect area, DuoRect r, double min_w, double min_h) {
++    if (!duo_rect_valid(area) || !duo_point_valid(r.x, r.y) || !isfinite(r.w) || !isfinite(r.h)) {
++        return duo_rect_make(0, 0, 0, 0);
++    }
++    double room_w = area.x + area.w - r.x;
++    double room_h = area.y + area.h - r.y;
++    double w = dmin(dmax(r.w, min_w), dmax(room_w, 1.0));
++    double h = dmin(dmax(r.h, min_h), dmax(room_h, 1.0));
++    return duo_rect_make(r.x, r.y, w, h);
++}
++
++DuoRect duo_cascade(DuoRect area, int index, double w, double h, double step) {
++    int n = index < 0 ? 0 : index % 6;
++    double x = area.x + 20.0 + n * step;
++    double y = area.y + 40.0 + n * step;
++    return duo_clamp(area, duo_rect_make(x, y, w, h), 120.0, 60.0);
++}
+diff --git a/tweak_sources/MilkyWay/DuoModel.c b/tweak_sources/MilkyWay/DuoModel.c
+new file mode 100644
+index 0000000..7dec668
+--- /dev/null
++++ b/tweak_sources/MilkyWay/DuoModel.c
+@@ -0,0 +1,364 @@
++#include <stdio.h>
++#include <string.h>
++#include "Core/DuoModel.h"
++
++void duo_model_init(DuoModel *m) {
++    memset(m, 0, sizeof *m);
++}
++
++static int valid_id(const char *id) {
++    if (!id || !*id) return 0;
++    size_t n = strlen(id);
++    if (n >= DUO_ID_MAX) return 0;
++    for (const char *p = id; *p; p++) if (*p == '\t' || *p == '\n' || *p == '\r') return 0;
++    return 1;
++}
++
++// The bundle identifier of a window key: the key up to the first '#'.
++static void bundle_of_key(const char *key, char *out, size_t cap) {
++    const char *hash = strchr(key, '#');
++    size_t n = hash ? (size_t)(hash - key) : strlen(key);
++    if (n >= cap) n = cap - 1;
++    memcpy(out, key, n);
++    out[n] = 0;
++}
++
++int duo_model_find(const DuoModel *m, const char *key) {
++    if (!valid_id(key)) return -1;
++    for (int i = 0; i < m->count; i++) if (strcmp(m->win[i].key, key) == 0) return i;
++    return -1;
++}
++
++int duo_model_open_count(const DuoModel *m) {
++    int n = 0;
++    for (int i = 0; i < m->count; i++) if (m->win[i].open) n++;
++    return n;
++}
++
++int duo_model_closed_count(const DuoModel *m) {
++    return m->count - duo_model_open_count(m);
++}
++
++static void raise_window(DuoModel *m, int i) {
++    m->win[i].z = ++m->next_z;
++}
++
++static void unbind_key(DuoModel *m, const char *key) {
++    for (int i = 0; i < m->alias_count;) {
++        if (strcmp(m->alias[i].key, key) == 0) {
++            for (int j = i; j < m->alias_count - 1; j++) m->alias[j] = m->alias[j + 1];
++            m->alias_count--;
++            memset(&m->alias[m->alias_count], 0, sizeof m->alias[m->alias_count]);
++        } else {
++            i++;
++        }
++    }
++}
++
++static void remove_at(DuoModel *m, int i) {
++    unbind_key(m, m->win[i].key);
++    for (int j = i; j < m->count - 1; j++) m->win[j] = m->win[j + 1];
++    m->count--;
++    memset(&m->win[m->count], 0, sizeof m->win[m->count]);
++}
++
++// Drops the closed record closed the longest ago. 1 when one was dropped.
++static int evict_oldest_closed(DuoModel *m) {
++    int best = -1;
++    for (int i = 0; i < m->count; i++) {
++        if (m->win[i].open) continue;
++        if (best < 0 || m->win[i].seq < m->win[best].seq) best = i;
++    }
++    if (best < 0) return 0;
++    remove_at(m, best);
++    return 1;
++}
++
++static int key_taken(const DuoModel *m, const char *key) {
++    return duo_model_find(m, key) >= 0;
++}
++
++// A key for a new window of `bundle`: the bundle itself, else "bundle#2", "bundle#3", ... the first free one.
++static int make_key(const DuoModel *m, const char *bundle, char *out, size_t cap) {
++    if (!key_taken(m, bundle)) {
++        if (strlen(bundle) >= cap) return 0;
++        strcpy(out, bundle);
++        return 1;
++    }
++    for (int n = 2; n < 1000; n++) {
++        snprintf(out, cap, "%s#%d", bundle, n);
++        if (!key_taken(m, out)) return 1;
++    }
++    return 0;
++}
++
++int duo_model_bind_scene(DuoModel *m, const char *key, const char *scene) {
++    if (!valid_id(scene) || duo_model_find(m, key) < 0) return 0;
++    for (int i = 0; i < m->alias_count; i++) {
++        if (strcmp(m->alias[i].scene, scene) == 0) return strcmp(m->alias[i].key, key) == 0;
++    }
++    if (m->alias_count >= DUO_MAX_ALIASES || duo_model_scene_count(m, key) >= DUO_SCENES_PER_WINDOW) return 0;
++    DuoAlias *a = &m->alias[m->alias_count++];
++    strcpy(a->scene, scene);
++    strcpy(a->key, key);
++    return 1;
++}
++
++void duo_model_unbind_scene(DuoModel *m, const char *scene) {
++    for (int i = 0; i < m->alias_count; i++) {
++        if (strcmp(m->alias[i].scene, scene) == 0) {
++            for (int j = i; j < m->alias_count - 1; j++) m->alias[j] = m->alias[j + 1];
++            m->alias_count--;
++            memset(&m->alias[m->alias_count], 0, sizeof m->alias[m->alias_count]);
++            return;
++        }
++    }
++}
++
++int duo_model_scene_count(const DuoModel *m, const char *key) {
++    int n = 0;
++    for (int i = 0; i < m->alias_count; i++) if (strcmp(m->alias[i].key, key) == 0) n++;
++    return n;
++}
++
++int duo_model_open(DuoModel *m, const char *bundle, DuoRect frame,
++                   const char *const *scenes, int scene_count, int *remembered) {
++    if (remembered) *remembered = 0;
++    if (!valid_id(bundle) || strchr(bundle, '#') != NULL || !duo_rect_valid(frame)) return -1;
++
++    // Reopen the most recently closed window of this app, if there is one.
++    int best = -1;
++    for (int i = 0; i < m->count; i++) {
++        char b[DUO_ID_MAX];
++        bundle_of_key(m->win[i].key, b, sizeof b);
++        if (m->win[i].open || strcmp(b, bundle) != 0) continue;
++        if (best < 0 || m->win[i].seq > m->win[best].seq) best = i;
++    }
++
++    int i;
++    if (best >= 0) {
++        i = best;
++        m->win[i].open = 1;
++        m->win[i].minimized = 0;
++        m->win[i].seq = 0;
++        if (remembered) *remembered = 1;
++    } else {
++        if (m->count >= DUO_MAX_WINDOWS && !evict_oldest_closed(m)) return -1;
++        char key[DUO_ID_MAX];
++        if (!make_key(m, bundle, key, sizeof key)) return -1;
++        i = m->count;
++        DuoWindowRec *w = &m->win[i];
++        memset(w, 0, sizeof *w);
++        strcpy(w->key, key);
++        strcpy(w->bundle, bundle);
++        w->frame = frame;
++        w->open = 1;
++        m->count++;
++    }
++    raise_window(m, i);
++    if (scenes) {
++        for (int s = 0; s < scene_count; s++) duo_model_bind_scene(m, m->win[i].key, scenes[s]);
++    }
++    return i;
++}
++
++int duo_model_close(DuoModel *m, const char *key) {
++    int i = duo_model_find(m, key);
++    if (i < 0) return 0;
++    if (m->win[i].open) {
++        m->win[i].open = 0;
++        m->win[i].minimized = 0;
++        m->win[i].seq = ++m->next_seq;
++        unbind_key(m, m->win[i].key);
++    }
++    duo_model_prune_closed(m);
++    return 1;
++}
++
++void duo_model_close_all(DuoModel *m) {
++    // Close in stacking order, back to front: the front-most window ends with the highest close order.
++    for (;;) {
++        int next = -1;
++        for (int i = 0; i < m->count; i++) {
++            if (!m->win[i].open) continue;
++            if (next < 0 || m->win[i].z < m->win[next].z) next = i;
++        }
++        if (next < 0) break;
++        m->win[next].open = 0;
++        m->win[next].minimized = 0;
++        m->win[next].seq = ++m->next_seq;
++        unbind_key(m, m->win[next].key);
++    }
++    duo_model_prune_closed(m);
++}
++
++void duo_model_prune_closed(DuoModel *m) {
++    while (duo_model_closed_count(m) > DUO_MAX_REMEMBERED && evict_oldest_closed(m)) { }
++}
++
++int duo_model_remove(DuoModel *m, const char *key) {
++    int i = duo_model_find(m, key);
++    if (i < 0) return 0;
++    remove_at(m, i);
++    return 1;
++}
++
++static int bundle_matches_prefix(const char *identifier, const char *bundle) {
++    size_t n = strlen(bundle);
++    if (strncmp(identifier, bundle, n) != 0) return 0;
++    if (identifier[n] == 0) return 1;
++    return strchr("-:_/| #", identifier[n]) != NULL;   // "." is not a separator: com.apple is not com.apple.Maps
++}
++
++int duo_model_find_for_identifier(const DuoModel *m, const char *identifier) {
++    if (!identifier || !*identifier) return -1;
++    // 1. an explicit scene binding
++    for (int a = 0; a < m->alias_count; a++) {
++        if (strcmp(m->alias[a].scene, identifier) == 0) {
++            int i = duo_model_find(m, m->alias[a].key);
++            if (i >= 0) return i;
++        }
++    }
++    // 2. exact key. A key with '#' is unambiguous. A plain bundle identifier that is also a key (the first window
++    //    of an app) is only resolved when it is the only open window of that app.
++    int bundle_open = 0;
++    for (int i = 0; i < m->count; i++) {
++        if (m->win[i].open && strcmp(m->win[i].bundle, identifier) == 0) bundle_open++;
++    }
++    for (int i = 0; i < m->count; i++) {
++        if (!m->win[i].open || strcmp(m->win[i].key, identifier) != 0) continue;
++        if (strchr(identifier, '#') != NULL || bundle_open <= 1) return i;
++        break;
++    }
++    // 3. exact bundle: only when exactly one window of that app is open. With two, the identifier is ambiguous
++    //    and is not resolved to either of them.
++    int only = -1, hits = 0;
++    for (int i = 0; i < m->count; i++) {
++        if (m->win[i].open && strcmp(m->win[i].bundle, identifier) == 0) { only = i; hits++; }
++    }
++    if (hits == 1) return only;
++    if (hits > 1) return -1;
++    // 4. prefix on a bundle identifier followed by a separator; the longest bundle wins, same ambiguity rule
++    int best = -1; size_t best_len = 0; int ties = 0;
++    for (int i = 0; i < m->count; i++) {
++        if (!m->win[i].open) continue;
++        size_t n = strlen(m->win[i].bundle);
++        if (!bundle_matches_prefix(identifier, m->win[i].bundle)) continue;
++        if (n > best_len) { best = i; best_len = n; ties = 1; }
++        else if (n == best_len) ties++;
++    }
++    return ties == 1 ? best : -1;
++}
++
++int duo_model_set_frame(DuoModel *m, const char *key, DuoRect frame) {
++    int i = duo_model_find(m, key);
++    if (i < 0 || !duo_rect_valid(frame)) return 0;
++    m->win[i].frame = frame;
++    return 1;
++}
++
++int duo_model_set_minimized(DuoModel *m, const char *key, int minimized) {
++    int i = duo_model_find(m, key);
++    if (i < 0 || !m->win[i].open) return 0;
++    m->win[i].minimized = minimized ? 1 : 0;
++    return 1;
++}
++
++int duo_model_focus(DuoModel *m, const char *key) {
++    int i = duo_model_find(m, key);
++    if (i < 0 || !m->win[i].open) return 0;
++    raise_window(m, i);
++    return 1;
++}
++
++int duo_model_front(const DuoModel *m) {
++    int best = -1;
++    for (int i = 0; i < m->count; i++) {
++        if (!m->win[i].open || m->win[i].minimized) continue;
++        if (best < 0 || m->win[i].z > m->win[best].z) best = i;
++    }
++    return best;
++}
++
++int duo_model_serialize(const DuoModel *m, char *buf, size_t cap) {
++    if (!buf || cap == 0) return -1;
++    int n = snprintf(buf, cap, "DUO3\n");
++    if (n < 0 || (size_t)n >= cap) return -1;
++    size_t used = (size_t)n;
++    for (int i = 0; i < m->count; i++) {
++        const DuoWindowRec *w = &m->win[i];
++        n = snprintf(buf + used, cap - used, "%s\t%s\t%.2f\t%.2f\t%.2f\t%.2f\t%d\t%d\t%d\t%llu\n",
++                     w->key, w->bundle, w->frame.x, w->frame.y, w->frame.w, w->frame.h,
++                     w->minimized, w->z, w->open, w->seq);
++        if (n < 0 || (size_t)n >= cap - used) return -1;
++        used += (size_t)n;
++    }
++    return (int)used;
++}
++
++// One line of any format version. Returns 1 when the record was read and is valid.
++static int parse_line(DuoModel *m, const char *line, int version) {
++    char key[DUO_ID_MAX], bundle[DUO_ID_MAX];
++    double x, y, w, h;
++    int minimized, z, open, fields;
++    unsigned long long seq = 0;
++    if (version == 3) {
++        fields = sscanf(line, "%127[^\t]\t%127[^\t]\t%lf\t%lf\t%lf\t%lf\t%d\t%d\t%d\t%llu",
++                        key, bundle, &x, &y, &w, &h, &minimized, &z, &open, &seq);
++        if (fields != 10) return 0;
++    } else if (version == 2) {
++        fields = sscanf(line, "%127[^\t]\t%lf\t%lf\t%lf\t%lf\t%d\t%d\t%d\t%llu",
++                        key, &x, &y, &w, &h, &minimized, &z, &open, &seq);
++        if (fields != 9) return 0;
++        bundle_of_key(key, bundle, sizeof bundle);
++    } else {
++        fields = sscanf(line, "%127[^\t]\t%lf\t%lf\t%lf\t%lf\t%d\t%d\t%d", key, &x, &y, &w, &h, &minimized, &z, &open);
++        if (fields != 8) return 0;
++        bundle_of_key(key, bundle, sizeof bundle);
++    }
++    DuoRect frame = duo_rect_make(x, y, w, h);
++    if (!valid_id(key) || !valid_id(bundle) || !duo_rect_valid(frame) || z < 0) return 0;
++    if (duo_model_find(m, key) >= 0) return 0;
++    // Full: the file is read in order, so a later (more recent) closed record replaces the oldest closed one.
++    // Open records are never replaced; a file of open records only fills the table.
++    if (m->count >= DUO_MAX_WINDOWS && !evict_oldest_closed(m)) return 0;
++    DuoWindowRec *r = &m->win[m->count];
++    memset(r, 0, sizeof *r);
++    strcpy(r->key, key);
++    strcpy(r->bundle, bundle);
++    r->frame = frame;
++    r->open = open ? 1 : 0;
++    r->minimized = (r->open && minimized) ? 1 : 0;
++    r->z = z;
++    if (version < 2 && !open) seq = ++m->next_seq;      // DUO1 has no close order: the line order is the recency
++    r->seq = r->open ? 0 : seq;
++    if (z > m->next_z) m->next_z = z;
++    if (r->seq > m->next_seq) m->next_seq = r->seq;
++    m->count++;
++    return 1;
++}
++
++int duo_model_parse(DuoModel *m, const char *text) {
++    duo_model_init(m);
++    if (!text) return -1;
++    int version;
++    if (strncmp(text, "DUO3\n", 5) == 0) version = 3;
++    else if (strncmp(text, "DUO2\n", 5) == 0) version = 2;
++    else if (strncmp(text, "DUO1\n", 5) == 0) version = 1;
++    else return -1;
++    const char *p = text + 5;
++    char line[2 * DUO_ID_MAX + 200];
++    while (*p) {
++        const char *eol = strchr(p, '\n');
++        size_t len = eol ? (size_t)(eol - p) : strlen(p);
++        if (len > 0 && len < sizeof line) {
++            memcpy(line, p, len);
++            line[len] = 0;
++            parse_line(m, line, version);
++        }
++        if (!eol) break;
++        p = eol + 1;
++    }
++    duo_model_prune_closed(m);
++    return m->count;
++}
+diff --git a/tweak_sources/MilkyWay/DuoPolicy.c b/tweak_sources/MilkyWay/DuoPolicy.c
+new file mode 100644
+index 0000000..881fcef
+--- /dev/null
++++ b/tweak_sources/MilkyWay/DuoPolicy.c
+@@ -0,0 +1,24 @@
++#include "Core/DuoPolicy.h"
++
++DuoKeepAliveMode duo_keepalive_mode_from_int(int value) {
++    return value == DUO_KEEPALIVE_VISIBILITY ? DUO_KEEPALIVE_VISIBILITY : DUO_KEEPALIVE_LEGACY;
++}
++
++int duo_keepalive_uses_timer(DuoKeepAliveMode mode) {
++    return mode == DUO_KEEPALIVE_LEGACY;
++}
++
++double duo_keepalive_timer_interval(DuoKeepAliveMode mode) {
++    return mode == DUO_KEEPALIVE_LEGACY ? 1.0 : 0.0;
++}
++
++int duo_keepalive_force_foreground_ex(DuoKeepAliveMode mode, DuoForegroundState state) {
++    if (!state.managed) return 0;
++    if (mode == DUO_KEEPALIVE_LEGACY) return 1;
++    return (state.open && !state.minimized && state.space_active) ? 1 : 0;
++}
++
++int duo_keepalive_force_foreground(DuoKeepAliveMode mode, int managed, int minimized) {
++    DuoForegroundState s = { managed, managed, minimized, 1 };   // compatibility: an open window is assumed
++    return duo_keepalive_force_foreground_ex(mode, s);
++}
+diff --git a/tweak_sources/MilkyWay/MWBackgrounderManager.h b/tweak_sources/MilkyWay/MWBackgrounderManager.h
+index 8193ab7..63030d1 100644
+--- a/tweak_sources/MilkyWay/MWBackgrounderManager.h
++++ b/tweak_sources/MilkyWay/MWBackgrounderManager.h
+@@ -11,5 +11,7 @@
+ - (void)setForegroundSceneID:(NSString *)sceneID enabled:(BOOL)enabled;
+ - (BOOL)isForegroundScene:(NSString *)sceneID;
+ - (BOOL)shouldKeepForeground:(FBScene *)scene;
++// The single foreground decision (see MWBackgrounderManager.m). exactSceneIDs: YES compares scene identifiers exactly.
++- (BOOL)keepForegroundForIdentifier:(NSString *)identifier exactSceneIDs:(BOOL)exact;
+ 
+ @end
+diff --git a/tweak_sources/MilkyWay/MWBackgrounderManager.m b/tweak_sources/MilkyWay/MWBackgrounderManager.m
+index e08d1a6..1e7ca6c 100644
+--- a/tweak_sources/MilkyWay/MWBackgrounderManager.m
++++ b/tweak_sources/MilkyWay/MWBackgrounderManager.m
+@@ -1,4 +1,6 @@
+ #import "MWBackgrounderManager.h"
++#import "Core/DuoCore.h"
++#import "Core/DuoPolicy.h"
+ 
+ @implementation MWBackgrounderManager
+ 
+@@ -50,15 +52,34 @@
+     if (!identifier && [scene respondsToSelector:@selector(identifier)]) {
+         identifier = [scene identifier];
+     }
+-    if (!identifier) return NO;
++    return [self keepForegroundForIdentifier:identifier exactSceneIDs:YES];
++}
+ 
++// The one foreground decision of MilkyWay. Every hook (FBScene updateSettings, UIMutableApplicationSceneSettings
++// deactivation, _UISceneHostingActivationStateHostComponent setForeground:) asks here, so they cannot disagree.
++// `managed` is the old membership test; `open` and `minimized` come from DuoCore and only matter in VISIBILITY.
++// exactSceneIDs: the UIMutableApplicationSceneSettings hook compared scene identifiers exactly, the others by
++// containment. Both are kept as they were.
++- (BOOL)keepForegroundForIdentifier:(NSString *)identifier exactSceneIDs:(BOOL)exact {
++    if (!identifier) return NO;
++    BOOL managed = NO;
+     for (NSString *bid in self.foregroundBundleIDs) {
+-        if ([identifier containsString:bid]) return YES;
++        if ([identifier containsString:bid]) { managed = YES; break; }
+     }
+-    for (NSString *sid in self.foregroundSceneIDs) {
+-        if ([sid isEqualToString:identifier]) return YES;
++    if (!managed) {
++        for (NSString *sid in self.foregroundSceneIDs) {
++            BOOL hit = exact ? [sid isEqualToString:identifier] : [identifier containsString:sid];
++            if (hit) { managed = YES; break; }
++        }
+     }
+-    return NO;
++    if (!managed) return NO;
++    DuoCore *core = [DuoCore shared];
++    DuoForegroundState state = {
++        1,
++        [core isOpenForIdentifier:identifier],
++        [core isMinimizedForIdentifier:identifier],
++        [core identifierIsInActiveSpace:identifier] ? 1 : 0
++    };
++    return duo_keepalive_force_foreground_ex(core.keepAliveMode, state) != 0;
+ }
+-
+ @end
+diff --git a/tweak_sources/MilkyWay/MWSceneHelper.h b/tweak_sources/MilkyWay/MWSceneHelper.h
+index 297a772..d7f74c0 100644
+--- a/tweak_sources/MilkyWay/MWSceneHelper.h
++++ b/tweak_sources/MilkyWay/MWSceneHelper.h
+@@ -8,6 +8,7 @@
+ + (void)sleepScene:(NSString *)identifier;
+ + (void)startKeepAliveForBundleID:(NSString *)bundleID;
+ + (void)stopKeepAliveForBundleID:(NSString *)bundleID;
+++ (void)syncKeepAliveTimersForOpenWindows;   // DuoPolicy: timers in line with the mode and the open windows
+ + (void)setSceneForeground:(FBScene *)scene foreground:(BOOL)fg;
+ 
+ @end
+diff --git a/tweak_sources/MilkyWay/MWSceneHelper.m b/tweak_sources/MilkyWay/MWSceneHelper.m
+index 14534f0..2b0588a 100644
+--- a/tweak_sources/MilkyWay/MWSceneHelper.m
++++ b/tweak_sources/MilkyWay/MWSceneHelper.m
+@@ -1,5 +1,7 @@
+ #import "MWSceneHelper.h"
+ #import "MWPassthroughWindow.h"
++#import "Core/DuoCore.h"
++#import "Core/DuoPolicy.h"
+ 
+ @implementation MWSceneHelper
+ 
+@@ -230,13 +232,19 @@ static NSMutableDictionary *_keepAliveTimers = nil;
+ 
+ + (void)startKeepAliveForBundleID:(NSString *)bundleID {
+     if (!bundleID) return;
++    DuoKeepAliveMode mode = [DuoCore shared].keepAliveMode;
++    if (!duo_keepalive_uses_timer(mode)) {
++        NSLog(@"[MilkyWayReborn] Keep-alive timer not used (DuoPolicy VISIBILITY) for %@", bundleID);
++        return;
++    }
+     if (!_keepAliveTimers) _keepAliveTimers = [NSMutableDictionary new];
+ 
+     // Stop existing timer if any
+     [self stopKeepAliveForBundleID:bundleID];
+ 
+     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+-    dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0), 1.0 * NSEC_PER_SEC, 0.1 * NSEC_PER_SEC);
++    dispatch_source_set_timer(timer, dispatch_walltime(NULL, 0),
++                              (uint64_t)(duo_keepalive_timer_interval(mode) * NSEC_PER_SEC), 0.1 * NSEC_PER_SEC);
+     dispatch_source_set_event_handler(timer, ^{
+         FBScene *scene = [self getFBScene:bundleID];
+         if (!scene) return;
+@@ -247,6 +255,22 @@ static NSMutableDictionary *_keepAliveTimers = nil;
+     NSLog(@"[MilkyWayReborn] Keep-alive timer started for %@", bundleID);
+ }
+ 
++// Brings the timers in line with DuoPolicy: none in VISIBILITY, one per open window in LEGACY.
+++ (void)syncKeepAliveTimersForOpenWindows {
++    DuoKeepAliveMode mode = [DuoCore shared].keepAliveMode;
++    NSArray<NSString *> *open = [[DuoCore shared] openWindowIdentifiers];
++    if (!duo_keepalive_uses_timer(mode)) {
++        for (NSString *bid in [_keepAliveTimers allKeys]) [self stopKeepAliveForBundleID:bid];
++        return;
++    }
++    for (NSString *bid in open) {
++        if (!_keepAliveTimers[bid]) [self startKeepAliveForBundleID:bid];
++    }
++    for (NSString *bid in [_keepAliveTimers allKeys]) {
++        if (![open containsObject:bid]) [self stopKeepAliveForBundleID:bid];
++    }
++}
++
+ + (void)stopKeepAliveForBundleID:(NSString *)bundleID {
+     if (!bundleID || !_keepAliveTimers) return;
+     dispatch_source_t timer = _keepAliveTimers[bundleID];
+diff --git a/tweak_sources/MilkyWay/MWWindowView.h b/tweak_sources/MilkyWay/MWWindowView.h
+index 365a8da..c36559a 100644
+--- a/tweak_sources/MilkyWay/MWWindowView.h
++++ b/tweak_sources/MilkyWay/MWWindowView.h
+@@ -24,6 +24,8 @@
+ @property (nonatomic) NSUInteger laidOutOrientation;
+ @property (nonatomic, strong) id foregroundAssertion;
+ @property (nonatomic, strong) id processAssertion;
++// DuoCore's key for this window (one app may have several windows; the key tells them apart).
++@property (nonatomic, copy, nullable) NSString *duoWindowKey;
+ 
+ - (instancetype)initWithContentView:(UIView *)contentView identifier:(NSString *)identifier scene:(FBScene *)scene;
+ - (void)updateContentViewFrame:(CGRect)frame;
+diff --git a/tweak_sources/MilkyWay/MWWindowView.m b/tweak_sources/MilkyWay/MWWindowView.m
+index 12f43e9..174369f 100644
+--- a/tweak_sources/MilkyWay/MWWindowView.m
++++ b/tweak_sources/MilkyWay/MWWindowView.m
+@@ -3,6 +3,7 @@
+ #import "MWSceneHelper.h"
+ #import "MWBackgrounderManager.h"
+ #import "MWPassthroughWindow.h"
++#import "Core/DuoCore.h"
+ 
+ #define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.reborn.scalemode.plist"
+ 
+@@ -112,6 +113,13 @@
+     [self addSubview:mainView];
+     [self addSubview:titleBar];
+ 
++    // Touching the content raises the window. cancelsTouchesInView = NO: the app still gets every touch.
++    UITapGestureRecognizer *contentFocus = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(contentFocusTapAction:)];
++    contentFocus.cancelsTouchesInView = NO;
++    contentFocus.delaysTouchesBegan = NO;
++    contentFocus.delaysTouchesEnded = NO;
++    [self addGestureRecognizer:contentFocus];
++
+     // Constraints for mainView (original uses: top=titleBarHeight, left=0, right=0, bottom=0)
+     CGFloat titleH = theme.titleBarHeight;
+     [self addConstraint:[NSLayoutConstraint constraintWithItem:mainView attribute:NSLayoutAttributeTop
+@@ -412,11 +420,45 @@
+         [self.superview bringSubviewToFront:self];
+     }
+     CGPoint loc = [gesture locationInView:self.superview];
+-    self.center = CGPointMake(loc.x - self.offset.x, loc.y - self.offset.y);
++    CGPoint wanted = CGPointMake(loc.x - self.offset.x, loc.y - self.offset.y);
++    if ([DuoCore shared].multitaskEnabled) {
++        // The window stays reachable: title bar in the usable area, part of it on screen. No jump: the offset is kept.
++        CGRect f = self.frame;
++        f.origin = CGPointMake(wanted.x - f.size.width / 2.0, wanted.y - f.size.height / 2.0);
++        self.frame = [[DuoCore shared] reachableFrame:f inBounds:self.superview.bounds
++                                          titleHeight:[MWThemeManager sharedInstance].titleBarHeight];
++    } else {
++        self.center = wanted;
++    }
++
++    if (gesture.state == UIGestureRecognizerStateEnded || gesture.state == UIGestureRecognizerStateCancelled) {
++        // DuoMultitask: a window released at a screen edge snaps to half or the whole screen.
++        CGPoint pointer = [gesture locationInView:self.superview];   // the coordinates the frames use
++        CGRect bounds = self.superview.bounds;
++        CGRect target;
++        CGRect resultFrame = self.frame;
++        if (gesture.state == UIGestureRecognizerStateEnded &&
++            [[DuoCore shared] snapFrameForPoint:pointer bounds:bounds outFrame:&target]) {
++            resultFrame = target;
++            [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
++                self.frame = target;
++            } completion:^(BOOL finished) {
++                [self layoutSubviews];
++            }];
++        }
++        [[DuoCore shared] setFrame:resultFrame forKey:self.duoWindowKey];
++    }
++}
++
++- (void)contentFocusTapAction:(UITapGestureRecognizer *)gesture {
++    if (![DuoCore shared].multitaskEnabled) return;
++    [self.superview bringSubviewToFront:self];
++    [[DuoCore shared] focusKey:self.duoWindowKey];
+ }
+ 
+ - (void)titleBarTapAction:(UITapGestureRecognizer *)gesture {
+     [self.superview bringSubviewToFront:self];
++    [[DuoCore shared] focusKey:self.duoWindowKey];
+ }
+ 
+ #pragma mark - Size Change (matches original)
+@@ -442,11 +484,21 @@
+     }
+ 
+     CGRect old = self.oldFrame;
+-    self.frame = CGRectMake(old.origin.x, old.origin.y, old.size.width + dx, old.size.height + (CGFloat)((float)dy));
++    CGRect proposed = CGRectMake(old.origin.x, old.origin.y, old.size.width + dx, old.size.height + (CGFloat)((float)dy));
++    if ([DuoCore shared].multitaskEnabled) {
++        self.frame = [[DuoCore shared] fittedFrame:proposed inBounds:self.superview.bounds
++                                       titleHeight:[MWThemeManager sharedInstance].titleBarHeight
++                                           minSize:CGSizeMake(100, 60)];
++    } else {
++        self.frame = proposed;
++    }
+     self.oldFrame = self.frame;
+     self.prevPos = [gesture locationInView:self];
+     [self.superview bringSubviewToFront:self];
+     [self layoutSubviews];
++    if (gesture.state == UIGestureRecognizerStateEnded) {
++        [[DuoCore shared] setFrame:self.frame forKey:self.duoWindowKey];
++    }
+ }
+ 
+ - (void)sizeChangeDoubleTap:(UITapGestureRecognizer *)gesture {
+@@ -457,9 +509,13 @@
+     CGFloat titleH = [MWThemeManager sharedInstance].titleBarHeight;
+ 
+     [UIView animateWithDuration:0.2 delay:0 options:0 animations:^{
+-        self.frame = CGRectMake(self.frame.origin.x, self.frame.origin.y, targetW, targetH + titleH);
++        CGRect target = CGRectMake(self.frame.origin.x, self.frame.origin.y, targetW, targetH + titleH);
++        self.frame = [DuoCore shared].multitaskEnabled
++            ? [[DuoCore shared] fittedFrame:target inBounds:self.superview.bounds titleHeight:titleH minSize:CGSizeMake(100, 60)]
++            : target;
+     } completion:^(BOOL finished) {
+         [self layoutSubviews];
++        [[DuoCore shared] setFrame:self.frame forKey:self.duoWindowKey];
+     }];
+ 
+     if (self.isAspectLock) {
+@@ -501,6 +557,7 @@
+ 
+     // Stop keep-alive timer
+     [MWSceneHelper stopKeepAliveForBundleID:self.bundleIdentifier];
++    [[DuoCore shared] closeWindowKey:self.duoWindowKey frame:(self.isOpen ? self.frame : self.prevFrame)];
+ 
+     NSString *sceneID = [self.scene identifier];
+     if (sceneID) {
+@@ -540,6 +597,7 @@
+             [self layoutSubviews];
+         }];
+         self.isOpen = NO;
++        [[DuoCore shared] setMinimized:YES forKey:self.duoWindowKey];
+     } else {
+         [UIView animateWithDuration:0.2 delay:0 options:0 animations:^{
+             self.layer.borderWidth = 1;
+@@ -554,6 +612,8 @@
+             [self layoutSubviews];
+         }];
+         self.isOpen = YES;
++        [[DuoCore shared] setMinimized:NO forKey:self.duoWindowKey];
++        [MWSceneHelper wakeUpScene:self.bundleIdentifier];   // shown again: back to the foreground
+     }
+ }
+ 
+@@ -561,9 +621,10 @@
+ 
+ - (void)maxButtonAction:(id)sender {
+     [UIView animateWithDuration:0.2 delay:0 options:0 animations:^{
+-        self.frame = [MWPassthroughWindow screenBoundsForView:self];
++        self.frame = self.superview.bounds;      // the container's own bounds: the same coordinates as the frames
+     } completion:^(BOOL finished) {
+         [self layoutSubviews];
++        [[DuoCore shared] setFrame:self.frame forKey:self.duoWindowKey];
+     }];
+ }
+ 
+diff --git a/tweak_sources/MilkyWay/Makefile b/tweak_sources/MilkyWay/Makefile
+index 0606646..bf3602c 100644
+--- a/tweak_sources/MilkyWay/Makefile
++++ b/tweak_sources/MilkyWay/Makefile
+@@ -6,7 +6,8 @@ include $(THEOS)/makefiles/common.mk
+ 
+ TWEAK_NAME = MilkyWayReborn
+ 
+-MilkyWayReborn_FILES = Tweak.x MWBackgrounderManager.m MWSceneHelper.m MWPassthroughWindow.m MWWindowView.m MWThemeManager.m
++MilkyWayReborn_FILES = Tweak.x MWBackgrounderManager.m MWSceneHelper.m MWPassthroughWindow.m MWWindowView.m MWThemeManager.m \
++    DuoLayout.c DuoModel.c DuoPolicy.c DuoCore.m
+ MilkyWayReborn_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+ MilkyWayReborn_FRAMEWORKS = UIKit CoreGraphics QuartzCore
+ 
+diff --git a/tweak_sources/MilkyWay/Tweak.x b/tweak_sources/MilkyWay/Tweak.x
+index 5fe68fe..26ae9b1 100644
+--- a/tweak_sources/MilkyWay/Tweak.x
++++ b/tweak_sources/MilkyWay/Tweak.x
+@@ -4,6 +4,7 @@
+ #import "MWSceneHelper.h"
+ #import "MWBackgrounderManager.h"
+ #import "MWThemeManager.h"
++#import "Core/DuoCore.h"
+ 
+ #define SCALE_MODE_PLIST @"/var/mobile/Library/Preferences/com.milkyway.reborn.scalemode.plist"
+ #define MW_LOG(fmt, ...) NSLog(@"[MilkyWayReborn] " fmt, ##__VA_ARGS__)
+@@ -212,6 +213,18 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
+         MWWindowView *windowView = [[MWWindowView alloc] initWithContentView:contentView
+                                                                   identifier:bundleID
+                                                                        scene:scene];
++        // DuoCore: a window reopens where it was last left (its frame is in the model; the default otherwise).
++        UIView *duoHolder = [MWPassthroughWindow contentHolder] ?: (UIView *)hostWindow;
++        CGRect duoFrame = windowView.frame;
++        windowView.duoWindowKey = [[DuoCore shared] openWindowForBundleID:bundleID
++                                                                 sceneIDs:[DuoCore sceneIdentifiersForScene:scene]
++                                                             defaultFrame:windowView.frame
++                                                                   bounds:duoHolder.bounds
++                                                                 frameOut:&duoFrame];
++        if (!CGRectEqualToRect(duoFrame, windowView.frame)) {
++            windowView.frame = duoFrame;
++            [windowView layoutSubviews];
++        }
+ 
+         Class sbAppCtrl = NSClassFromString(@"SBApplicationController");
+         SBApplication *app = [[sbAppCtrl sharedInstance] applicationWithBundleIdentifier:bundleID];
+@@ -534,21 +547,13 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
+ 
+ 
+         if (identifier) {
+-            for (NSString *bid in mgr.foregroundBundleIDs) {
+-                if ([identifier containsString:bid]) {
+-                    MW_LOG(@"  BLOCKED deactivation (matched bundleID %@)", bid);
+-                    %orig(0);
+-                    return;
+-                }
+-            }
+-            for (NSString *sid in mgr.foregroundSceneIDs) {
+-                if ([sid isEqualToString:identifier]) {
+-                    MW_LOG(@"  BLOCKED deactivation (matched sceneID %@)", sid);
+-                    %orig(0);
+-                    return;
+-                }
++            if ([mgr keepForegroundForIdentifier:identifier exactSceneIDs:YES]) {
++                MW_LOG(@"  BLOCKED deactivation (DuoPolicy, %@)", identifier);
++                %orig(0);
++                return;
+             }
+-        } else if ([mgr.foregroundBundleIDs count] > 0) {
++        } else if ([mgr.foregroundBundleIDs count] > 0 && [DuoCore shared].keepAliveMode == DUO_KEEPALIVE_LEGACY) {
++            // Unknown identifier: LEGACY keeps everything managed, as before. VISIBILITY does not guess.
+             %orig(0);
+             return;
+         }
+@@ -612,19 +617,9 @@ static void mw_createWindowForApp(NSString *bundleID, NSString *sceneID) {
+                     }
+                 }
+ 
+-                if (sceneId) {
+-                    for (NSString *bid in mgr.foregroundBundleIDs) {
+-                        if ([sceneId containsString:bid]) {
+-                            %orig(YES);
+-                            return;
+-                        }
+-                    }
+-                    for (NSString *sid in mgr.foregroundSceneIDs) {
+-                        if ([sceneId containsString:sid]) {
+-                            %orig(YES);
+-                            return;
+-                        }
+-                    }
++                if (sceneId && [mgr keepForegroundForIdentifier:sceneId exactSceneIDs:NO]) {
++                    %orig(YES);
++                    return;
+                 }
+             } @catch (NSException *e) {}
+         }
+@@ -799,6 +794,10 @@ static void mw_runtimeActivate(void) {
+     @autoreleasepool {
+         _activeAssertions = [NSMutableDictionary new];
+         [MWBackgrounderManager sharedInstance];
++        [DuoCore shared].keepAliveModeDidChange = ^(DuoKeepAliveMode mode) {
++            MW_LOG(@"DuoPolicy mode changed to %d", (int)mode);
++            [MWSceneHelper syncKeepAliveTimersForOpenWindows];
++        };
+         MW_LOG(@"Loaded (iOS %@)", [[UIDevice currentDevice] systemVersion]);
+         %init;
+         // If SpringBoard is ALREADY running (opainject, no respring), do the launch-time
+diff --git a/tweak_sources/MilkyWay/tests/Makefile b/tweak_sources/MilkyWay/tests/Makefile
+new file mode 100644
+index 0000000..ee2370c
+--- /dev/null
++++ b/tweak_sources/MilkyWay/tests/Makefile
+@@ -0,0 +1,30 @@
++# Unit tests for the pure-C parts of DuoCore / DuoMultitask. Host C11 compiler, no iOS SDK needed:
++#   make -C tweak_sources/MilkyWay/tests
++CC      ?= cc
++CFLAGS  = -std=c11 -Wall -Wextra -Werror -pedantic -g
++SRC     = ../DuoLayout.c ../DuoModel.c ../DuoPolicy.c
++TESTS   = test_layout test_model_policy test_identity
++
++all: test
++test: $(TESTS)
++	./test_layout
++	./test_model_policy
++	./test_identity
++
++test_layout: test_layout.c $(SRC)
++	$(CC) $(CFLAGS) -o $@ test_layout.c $(SRC)
++
++test_model_policy: test_model_policy.c $(SRC)
++	$(CC) $(CFLAGS) -o $@ test_model_policy.c $(SRC)
++
++test_identity: test_identity.c $(SRC)
++	$(CC) $(CFLAGS) -o $@ test_identity.c $(SRC)
++
++# Same suites with AddressSanitizer and UBSan, where the host supports them (make asan).
++asan:
++	$(MAKE) clean
++	$(MAKE) CFLAGS="$(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer" test
++
++clean:
++	rm -f $(TESTS)
++.PHONY: all test asan clean
+diff --git a/tweak_sources/MilkyWay/tests/test_identity.c b/tweak_sources/MilkyWay/tests/test_identity.c
+new file mode 100644
+index 0000000..e87495d
+--- /dev/null
++++ b/tweak_sources/MilkyWay/tests/test_identity.c
+@@ -0,0 +1,97 @@
++// Scene identifier -> window resolution. Covers: a scene id that contains the bundle id, one that does not,
++// several scenes of the same app, binding and unbinding on open and close, and ambiguity.
++#include <stdio.h>
++#include <string.h>
++#include "../Core/DuoModel.h"
++static int fails = 0, checks = 0;
++#define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
++static DuoRect R(double x, double y, double w, double h) { return duo_rect_make(x, y, w, h); }
++
++static void scene_contains_bundle(void) {
++    DuoModel m; duo_model_init(&m); int rem;
++    duo_model_open(&m, "com.apple.Maps", R(0, 0, 100, 100), NULL, 0, &rem);
++    int i = duo_model_find_for_identifier(&m, "com.apple.Maps-scene-7");     // separator after the bundle
++    CHECK(i == 0);
++    CHECK(duo_model_find_for_identifier(&m, "com.apple.Maps") == 0);        // exact bundle
++    CHECK(duo_model_find_for_identifier(&m, "com.apple.Maps:uuid") == 0);
++}
++
++static void scene_without_bundle(void) {
++    DuoModel m; duo_model_init(&m); int rem;
++    duo_model_open(&m, "com.apple.Maps", R(0, 0, 100, 100), NULL, 0, &rem);
++    CHECK(duo_model_find_for_identifier(&m, "xyz.123") == -1);               // unrelated id
++    CHECK(duo_model_find_for_identifier(&m, "scene-without-bundle") == -1);
++    CHECK(duo_model_find_for_identifier(&m, NULL) == -1);
++    CHECK(duo_model_find_for_identifier(&m, "") == -1);
++    /* a bound scene resolves even when its id has no relation to the bundle */
++    const char *s[] = { "opaque-scene-uuid-42" };
++    duo_model_close(&m, "com.apple.Maps");
++    duo_model_open(&m, "com.apple.Maps", R(0, 0, 100, 100), s, 1, &rem);
++    CHECK(duo_model_find_for_identifier(&m, "opaque-scene-uuid-42") == 0);
++}
++
++static void substring_is_not_a_match(void) {
++    DuoModel m; duo_model_init(&m); int rem;
++    duo_model_open(&m, "com.a", R(0, 0, 100, 100), NULL, 0, &rem);
++    CHECK(duo_model_find_for_identifier(&m, "com.ab") == -1);               // no substring match
++    CHECK(duo_model_find_for_identifier(&m, "com.apple.Maps") == -1);       // "com.apple" is not "com.a"
++    DuoModel n; duo_model_init(&n);
++    duo_model_open(&n, "com.apple", R(0, 0, 100, 100), NULL, 0, &rem);
++    CHECK(duo_model_find_for_identifier(&n, "com.apple.Maps") == -1);       // "." is not a separator
++    CHECK(duo_model_find_for_identifier(&n, "com.apple-x") == 0);           // "-" is
++}
++
++static void several_scenes_of_one_app(void) {
++    DuoModel m; duo_model_init(&m); int rem;
++    const char *s1[] = { "scene.A" }, *s2[] = { "scene.B" };
++    int a = duo_model_open(&m, "com.app", R(0, 0, 100, 100), s1, 1, &rem);
++    int b = duo_model_open(&m, "com.app", R(50, 50, 100, 100), s2, 1, &rem);
++    CHECK(a == 0 && b == 1 && strcmp(m.win[1].key, "com.app#2") == 0);
++    CHECK(duo_model_find_for_identifier(&m, "scene.A") == a);               // each scene to its own window
++    CHECK(duo_model_find_for_identifier(&m, "scene.B") == b);
++    /* a bundle id with two open windows is ambiguous: not resolved to either */
++    CHECK(duo_model_find_for_identifier(&m, "com.app") == -1);
++    CHECK(duo_model_find_for_identifier(&m, "com.app-other") == -1);
++
++    /* closing one window: its scene stops resolving, the other is untouched */
++    CHECK(duo_model_close(&m, "com.app"));
++    CHECK(duo_model_find_for_identifier(&m, "scene.A") == -1);
++    CHECK(duo_model_find_for_identifier(&m, "scene.B") == b);
++    /* with one window left, the bundle id is unambiguous again */
++    CHECK(duo_model_find_for_identifier(&m, "com.app") == b);
++    CHECK(duo_model_scene_count(&m, "com.app") == 0);
++    CHECK(duo_model_scene_count(&m, "com.app#2") == 1);
++}
++
++static void binding_lifecycle(void) {
++    DuoModel m; duo_model_init(&m); int rem;
++    const char *s[] = { "scene.X" };
++    duo_model_open(&m, "com.one", R(0, 0, 100, 100), s, 1, &rem);
++    /* a second open of the same scene for another app is refused by the binding table */
++    CHECK(duo_model_bind_scene(&m, "com.one#2", "scene.X") == 0);           // no such window yet
++    int two = duo_model_open(&m, "com.one", R(0, 0, 100, 100), NULL, 0, &rem);
++    CHECK(two == 1);
++    CHECK(duo_model_bind_scene(&m, "com.one#2", "scene.X") == 0);           // already bound to com.one
++    /* closing removes the binding: the scene id can be bound again */
++    CHECK(duo_model_close(&m, "com.one"));
++    CHECK(duo_model_bind_scene(&m, "com.one#2", "scene.X") == 1);
++    CHECK(duo_model_find_for_identifier(&m, "scene.X") == 1);
++    /* reopen of a closed window keeps its record and takes new bindings */
++    CHECK(duo_model_close(&m, "com.one#2"));
++    CHECK(duo_model_find_for_identifier(&m, "scene.X") == -1);
++    int again = duo_model_open(&m, "com.one", R(9, 9, 9, 9), NULL, 0, &rem);
++    CHECK(again >= 0 && rem == 1);
++    CHECK(duo_model_bind_scene(&m, m.win[again].key, "scene.Y") == 1);
++    CHECK(duo_model_find_for_identifier(&m, "scene.Y") == again);
++}
++
++int main(void) {
++    scene_contains_bundle();
++    scene_without_bundle();
++    substring_is_not_a_match();
++    several_scenes_of_one_app();
++    binding_lifecycle();
++    if (fails) { printf("identity: %d of %d check(s) failed\n", fails, checks); return 1; }
++    printf("identity: %d checks passed\n", checks);
++    return 0;
++}
+diff --git a/tweak_sources/MilkyWay/tests/test_layout.c b/tweak_sources/MilkyWay/tests/test_layout.c
+new file mode 100644
+index 0000000..35ed9aa
+--- /dev/null
++++ b/tweak_sources/MilkyWay/tests/test_layout.c
+@@ -0,0 +1,95 @@
++#include <stdio.h>
++#include <math.h>
++#include "../Core/DuoLayout.h"
++static int fails = 0, checks = 0;
++#define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++int main(void) {
++    DuoRect land = duo_rect_make(0, 0, 896, 414);      // iPhone 11 landscape, points
++    DuoRect port = duo_rect_make(0, 0, 414, 896);      // iPhone 11 portrait, points
++    double nan = NAN, inf = INFINITY;
++
++    /* validity */
++    CHECK(duo_rect_valid(port));
++    CHECK(!duo_rect_valid(duo_rect_make(nan, 0, 10, 10)));
++    CHECK(!duo_rect_valid(duo_rect_make(0, inf, 10, 10)));
++    CHECK(!duo_rect_valid(duo_rect_make(0, 0, 0, 10)));
++    CHECK(!duo_rect_valid(duo_rect_make(0, 0, -5, 10)));
++    CHECK(!duo_rect_valid(duo_rect_make(0, 0, DUO_MAX_DIM + 1, 10)));
++    CHECK(!duo_rect_valid(duo_rect_make(DUO_MAX_COORD + 1, 0, 10, 10)));
++
++    /* usable area excludes the status bar */
++    DuoRect area = duo_usable_area(port, 48);
++    CHECK(duo_rect_equal(area, duo_rect_make(0, 48, 414, 848)));
++    CHECK(duo_usable_area(port, nan).w == 0);
++    CHECK(duo_usable_area(port, 900).w == 0);
++
++    /* halves */
++    CHECK(duo_rect_equal(duo_half(land, 0, 1), duo_rect_make(0, 0, 448, 414)));
++    CHECK(duo_rect_equal(duo_half(land, 1, 1), duo_rect_make(448, 0, 448, 414)));
++    CHECK(duo_rect_equal(duo_half(port, 1, 0), duo_rect_make(0, 448, 414, 448)));
++
++    /* snap zones: landscape */
++    DuoRect la = duo_usable_area(land, 0);
++    CHECK(duo_snap_zone(la, 5, 200, 24) == DUO_SNAP_LEFT);
++    CHECK(duo_snap_zone(la, 890, 200, 24) == DUO_SNAP_RIGHT);
++    CHECK(duo_snap_zone(la, 300, 3, 24) == DUO_SNAP_FULL);
++    CHECK(duo_snap_zone(la, 5, 3, 24) == DUO_SNAP_LEFT);       // corner: left wins
++    CHECK(duo_snap_zone(la, 300, 200, 24) == DUO_SNAP_NONE);
++    CHECK(duo_snap_zone(la, -10, 200, 24) == DUO_SNAP_NONE);
++    CHECK(duo_snap_zone(la, nan, 200, 24) == DUO_SNAP_NONE);
++
++    /* snap zones: portrait - top = whole area, bottom = lower half, no left/right */
++    CHECK(duo_snap_zone(area, 300, 50, 24) == DUO_SNAP_FULL);
++    CHECK(duo_snap_zone(area, 300, 900 - 10, 24) == DUO_SNAP_BOTTOM);
++    CHECK(duo_snap_zone(area, 5, 400, 24) == DUO_SNAP_NONE);
++    CHECK(duo_snap_zone(area, 300, 10, 24) == DUO_SNAP_NONE);  // inside the status bar: outside the area
++
++    /* snap frames */
++    DuoRect f;
++    CHECK(duo_snap_frame(la, DUO_SNAP_LEFT, &f) && duo_rect_equal(f, duo_half(la, 0, 1)));
++    CHECK(duo_snap_frame(la, DUO_SNAP_RIGHT, &f) && duo_rect_equal(f, duo_half(la, 1, 1)));
++    CHECK(duo_snap_frame(area, DUO_SNAP_FULL, &f) && duo_rect_equal(f, area));
++    CHECK(duo_snap_frame(area, DUO_SNAP_BOTTOM, &f) && duo_rect_equal(f, duo_rect_make(0, 48 + 424, 414, 424)));
++    CHECK(duo_snap_frame(area, DUO_SNAP_NONE, &f) == 0);
++
++    /* reachable: a moved window stays reachable beyond each of the four edges */
++    DuoRect r = duo_rect_make(100, 200, 300, 400);
++    DuoRect o = duo_reachable(area, r, 44, 44);
++    CHECK(duo_rect_equal(o, r));                               // inside: untouched
++    o = duo_reachable(area, duo_rect_make(-1000, 300, 300, 400), 44, 44);
++    CHECK(o.x == 44 - 300 && o.w == 300 && o.h == 400);        // left: 44 pt stay on screen
++    o = duo_reachable(area, duo_rect_make(1000, 300, 300, 400), 44, 44);
++    CHECK(o.x == 414 - 44);                                    // right
++    o = duo_reachable(area, duo_rect_make(100, -500, 300, 400), 44, 44);
++    CHECK(o.y == 48);                                          // top: title bar stays under the status bar
++    o = duo_reachable(area, duo_rect_make(100, 5000, 300, 400), 44, 44);
++    CHECK(o.y == 48 + 848 - 44);                               // bottom: title bar stays on screen
++    CHECK(o.w == 300 && o.h == 400);                           // size never changes while moving
++    o = duo_reachable(area, duo_rect_make(nan, inf, 300, 400), 44, 44);
++    CHECK(duo_rect_valid(o));                                  // non-finite origin: replaced, still valid
++
++    /* fit size: resize never leaves the area, never shrinks below the minimum */
++    DuoRect z = duo_fit_size(area, duo_rect_make(100, 200, 500, 400), 100, 60);
++    CHECK(z.x == 100 && z.y == 200 && z.w == 414 - 100 && z.h == 400);
++    z = duo_fit_size(area, duo_rect_make(100, 200, 10, 10), 100, 60);
++    CHECK(z.w == 100 && z.h == 60);
++    z = duo_fit_size(area, duo_rect_make(100, 800, 200, 500), 100, 60);
++    CHECK(z.y + z.h <= 48 + 848 + 0.0001);
++    CHECK(duo_fit_size(area, duo_rect_make(nan, 0, 1, 1), 1, 1).w == 0);
++
++    /* restore: a remembered frame that no longer fits is brought inside */
++    DuoRect rest = duo_clamp(area, duo_rect_make(900, 900, 300, 300), 100, 44);
++    CHECK(rest.x + rest.w <= 414.0001 && rest.y + rest.h <= 896.0001 && rest.y >= 48);
++    rest = duo_clamp(area, duo_rect_make(0, 0, 9000, 9000), 100, 44);
++    CHECK(rest.w == 414 && rest.h == 848);
++
++    /* cascade */
++    DuoRect a0 = duo_cascade(area, 0, 300, 400, 30);
++    CHECK(duo_rect_equal(a0, duo_cascade(area, 6, 300, 400, 30)));
++    CHECK(duo_rect_valid(a0) && a0.y >= 48);
++
++    if (fails) { printf("layout: %d of %d check(s) failed\n", fails, checks); return 1; }
++    printf("layout: %d checks passed\n", checks);
++    return 0;
++}
+diff --git a/tweak_sources/MilkyWay/tests/test_model_policy.c b/tweak_sources/MilkyWay/tests/test_model_policy.c
+new file mode 100644
+index 0000000..6ac8732
+--- /dev/null
++++ b/tweak_sources/MilkyWay/tests/test_model_policy.c
+@@ -0,0 +1,229 @@
++#include <stdio.h>
++#include <string.h>
++#include <math.h>
++#include "../Core/DuoModel.h"
++#include "../Core/DuoPolicy.h"
++static int fails = 0, checks = 0;
++#define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++static DuoRect R(double x, double y, double w, double h) { return duo_rect_make(x, y, w, h); }
++static void app(char *buf, size_t n, int i) { snprintf(buf, n, "app.%02d", i); }
++
++static void policy_tests(void) {
++    CHECK(duo_keepalive_mode_from_int(0) == DUO_KEEPALIVE_LEGACY);
++    CHECK(duo_keepalive_mode_from_int(7) == DUO_KEEPALIVE_LEGACY);
++    CHECK(duo_keepalive_mode_from_int(1) == DUO_KEEPALIVE_VISIBILITY);
++    CHECK(duo_keepalive_uses_timer(DUO_KEEPALIVE_LEGACY) == 1 && duo_keepalive_timer_interval(DUO_KEEPALIVE_LEGACY) == 1.0);
++    CHECK(duo_keepalive_uses_timer(DUO_KEEPALIVE_VISIBILITY) == 0);
++
++    DuoForegroundState s;   /* {managed, open, minimized, space_active} */
++    s = (DuoForegroundState){1, 1, 0, 1}; CHECK(duo_keepalive_force_foreground_ex(DUO_KEEPALIVE_LEGACY, s) == 1);
++    s = (DuoForegroundState){1, 1, 1, 1}; CHECK(duo_keepalive_force_foreground_ex(DUO_KEEPALIVE_LEGACY, s) == 1);
++    s = (DuoForegroundState){1, 0, 0, 1}; CHECK(duo_keepalive_force_foreground_ex(DUO_KEEPALIVE_LEGACY, s) == 1);
++    s = (DuoForegroundState){0, 0, 0, 1}; CHECK(duo_keepalive_force_foreground_ex(DUO_KEEPALIVE_LEGACY, s) == 0);
++    s = (DuoForegroundState){1, 1, 0, 1}; CHECK(duo_keepalive_force_foreground_ex(DUO_KEEPALIVE_VISIBILITY, s) == 1);
++    s = (DuoForegroundState){1, 1, 1, 1}; CHECK(duo_keepalive_force_foreground_ex(DUO_KEEPALIVE_VISIBILITY, s) == 0);
++    s = (DuoForegroundState){1, 1, 0, 0}; CHECK(duo_keepalive_force_foreground_ex(DUO_KEEPALIVE_VISIBILITY, s) == 0);
++    s = (DuoForegroundState){1, 0, 0, 1}; CHECK(duo_keepalive_force_foreground_ex(DUO_KEEPALIVE_VISIBILITY, s) == 0);
++}
++
++static void open_basics(void) {
++    DuoModel m; duo_model_init(&m);
++    int rem = -1;
++    int i = duo_model_open(&m, "com.apple.mobilesafari", R(0, 48, 200, 300), NULL, 0, &rem);
++    CHECK(i == 0 && rem == 0 && strcmp(m.win[0].key, "com.apple.mobilesafari") == 0);
++
++    /* a second window of the same app gets its own key: MilkyWay allows it */
++    int j = duo_model_open(&m, "com.apple.mobilesafari", R(10, 80, 200, 300), NULL, 0, &rem);
++    CHECK(j == 1 && rem == 0 && strcmp(m.win[1].key, "com.apple.mobilesafari#2") == 0);
++    CHECK(strcmp(m.win[1].bundle, "com.apple.mobilesafari") == 0);
++    CHECK(duo_model_open_count(&m) == 2);
++
++    /* invalid bundle or frame refused */
++    CHECK(duo_model_open(&m, "bad\tid", R(0, 0, 1, 1), NULL, 0, &rem) == -1);
++    CHECK(duo_model_open(&m, "", R(0, 0, 1, 1), NULL, 0, &rem) == -1);
++    CHECK(duo_model_open(&m, "x#y", R(0, 0, 1, 1), NULL, 0, &rem) == -1);
++    CHECK(duo_model_open(&m, "nan", R(0.0 / 0.0, 0, 1, 1), NULL, 0, &rem) == -1);
++    CHECK(duo_model_open(&m, "zero", R(0, 0, 0, 10), NULL, 0, &rem) == -1);
++
++    /* focus raises; minimise only open windows */
++    CHECK(duo_model_focus(&m, "com.apple.mobilesafari"));
++    CHECK(duo_model_front(&m) == 0);
++    CHECK(duo_model_set_minimized(&m, "com.apple.mobilesafari", 1));
++    CHECK(duo_model_front(&m) == 1);
++
++    /* closing keeps the record and its frame; reopening reuses it */
++    CHECK(duo_model_close(&m, "com.apple.mobilesafari#2"));
++    CHECK(duo_model_find(&m, "com.apple.mobilesafari#2") == 1 && !m.win[1].open);
++    CHECK(!duo_model_set_minimized(&m, "com.apple.mobilesafari#2", 1));   // closed: not minimisable
++    int k = duo_model_open(&m, "com.apple.mobilesafari", R(99, 99, 1, 1), NULL, 0, &rem);
++    CHECK(k == 1 && rem == 1 && duo_rect_equal(m.win[1].frame, R(10, 80, 200, 300)) && m.win[1].open);
++    CHECK(!m.win[1].minimized);                                           // reopens expanded
++    CHECK(duo_model_remove(&m, "com.apple.mobilesafari#2"));
++    CHECK(duo_model_find(&m, "com.apple.mobilesafari#2") == -1);
++    CHECK(duo_model_remove(&m, "missing") == 0);
++}
++
++static void scene_bindings(void) {
++    DuoModel m; duo_model_init(&m);
++    int rem;
++    const char *s1[] = { "scene.one" };
++    int i = duo_model_open(&m, "app.x", R(0, 0, 100, 100), s1, 1, &rem);
++    CHECK(i == 0 && duo_model_scene_count(&m, "app.x") == 1);
++    CHECK(duo_model_bind_scene(&m, "app.x", "scene.one") == 1);              // same window: fine
++    CHECK(duo_model_bind_scene(&m, "app.x", "scene.two") == 1);
++    CHECK(duo_model_bind_scene(&m, "app.x", "scene.three") == 1);
++    CHECK(duo_model_bind_scene(&m, "app.x", "scene.four") == 1);
++    CHECK(duo_model_bind_scene(&m, "app.x", "scene.five") == 0);             // at most 4 per window
++
++    int j = duo_model_open(&m, "app.y", R(0, 0, 100, 100), NULL, 0, &rem);
++    CHECK(j == 1);
++    CHECK(duo_model_bind_scene(&m, "app.y", "scene.one") == 0);              // already bound to app.x
++    CHECK(duo_model_bind_scene(&m, "missing.key", "scene.z") == 0);
++
++    /* closing unbinds every scene of the window */
++    CHECK(duo_model_close(&m, "app.x"));
++    CHECK(duo_model_scene_count(&m, "app.x") == 0);
++    CHECK(duo_model_bind_scene(&m, "app.y", "scene.one") == 1);              // free again
++}
++
++static void capacity_and_pruning(void) {
++    char id[32]; DuoRect r = R(0, 0, 100, 100); int rem;
++    /* full table of open windows refuses one more (no silent overwrite) */
++    DuoModel full; duo_model_init(&full);
++    for (int i = 0; i < DUO_MAX_WINDOWS; i++) { app(id, sizeof id, i); CHECK(duo_model_open(&full, id, r, NULL, 0, &rem) == i); }
++    CHECK(duo_model_open(&full, "one.more", r, NULL, 0, &rem) == -1);
++
++    /* 32 open windows, then close_all: 24 remembered, the most recently focused ones kept */
++    CHECK(duo_model_focus(&full, "app.00"));                                  // app.00 is now the front-most
++    duo_model_close_all(&full);
++    CHECK(duo_model_open_count(&full) == 0);
++    CHECK(duo_model_closed_count(&full) == DUO_MAX_REMEMBERED);
++    /* close order: app.01..app.31 in stacking order, then app.00 (front-most, closed last).
++       The 24 most recent closes are app.09..app.31 and app.00. */
++    CHECK(duo_model_find(&full, "app.00") >= 0);                              // the front-most survives
++    CHECK(duo_model_find(&full, "app.31") >= 0);
++    CHECK(duo_model_find(&full, "app.01") == -1);                             // back of the stack dropped first
++    CHECK(duo_model_find(&full, "app.08") == -1);
++    CHECK(duo_model_find(&full, "app.09") >= 0);
++
++    /* mix of open and closed: close_all keeps every open one, then prunes only closed records */
++    DuoModel mix; duo_model_init(&mix);
++    for (int i = 0; i < 20; i++) { app(id, sizeof id, i); duo_model_open(&mix, id, r, NULL, 0, &rem); duo_model_close(&mix, id); }
++    for (int i = 20; i < 25; i++) { app(id, sizeof id, i); duo_model_open(&mix, id, r, NULL, 0, &rem); }
++    CHECK(duo_model_open_count(&mix) == 5 && duo_model_closed_count(&mix) == 20);
++    duo_model_close_all(&mix);
++    CHECK(duo_model_closed_count(&mix) == DUO_MAX_REMEMBERED);
++    CHECK(duo_model_find(&mix, "app.24") >= 0);                               // newest closed survives
++    CHECK(duo_model_find(&mix, "app.00") == -1);                              // oldest closed dropped
++    CHECK(duo_model_find(&mix, "app.20") >= 0 && duo_model_find(&mix, "app.00") == -1);
++
++    /* a new window evicts the oldest closed one only when the table is full */
++    DuoModel room; duo_model_init(&room);
++    for (int i = 0; i < DUO_MAX_WINDOWS; i++) { app(id, sizeof id, i); duo_model_open(&room, id, r, NULL, 0, &rem); duo_model_close(&room, id); }
++    /* after the pruning the table holds 24 closed records: room for new windows without eviction */
++    CHECK(duo_model_open(&room, "fresh.app", r, NULL, 0, &rem) >= 0);
++    CHECK(duo_model_find(&room, "app.08") >= 0);
++    for (int i = 0; i < 7; i++) { snprintf(id, sizeof id, "open.%d", i); CHECK(duo_model_open(&room, id, r, NULL, 0, &rem) >= 0); }
++    CHECK(duo_model_open(&room, "extra.app", r, NULL, 0, &rem) >= 0);
++    CHECK(duo_model_find(&room, "app.08") == -1);                             // oldest closed evicted
++    CHECK(duo_model_open_count(&room) == 9);
++}
++
++static void respring_and_prune_on_load(void) {
++    DuoModel m; duo_model_init(&m);
++    int rem;
++    duo_model_open(&m, "one", R(5, 50, 300, 400), NULL, 0, &rem);
++    duo_model_open(&m, "two", R(1, 2, 3, 4), NULL, 0, &rem);
++    duo_model_set_minimized(&m, "two", 1);
++    char buf[8192];
++    CHECK(duo_model_serialize(&m, buf, sizeof buf) > 0);
++
++    DuoModel after;
++    CHECK(duo_model_parse(&after, buf) == 2 && duo_model_open_count(&after) == 2);
++    duo_model_close_all(&after);                       /* what DuoCore does at start-up */
++    CHECK(duo_model_open_count(&after) == 0 && duo_model_closed_count(&after) == 2);
++    CHECK(duo_rect_equal(after.win[duo_model_find(&after, "one")].frame, R(5, 50, 300, 400)));
++    CHECK(!after.win[duo_model_find(&after, "two")].minimized);
++    CHECK(duo_model_front(&after) == -1);
++    CHECK(duo_model_open(&after, "one", R(0, 0, 9, 9), NULL, 0, &rem) >= 0 && rem == 1);
++    CHECK(duo_rect_equal(after.win[duo_model_find(&after, "one")].frame, R(5, 50, 300, 400)));
++
++    /* load of a file with 40 closed records (DUO2 and DUO1): pruned to the limit, most recent kept */
++    static char old2[16384], old1[16384];
++    size_t u2 = (size_t)snprintf(old2, sizeof old2, "DUO2\n"), u1 = (size_t)snprintf(old1, sizeof old1, "DUO1\n");
++    for (int i = 0; i < 40; i++) {
++        u2 += (size_t)snprintf(old2 + u2, sizeof old2 - u2, "w%02d\t1\t2\t3\t4\t0\t%d\t0\t%d\n", i, i + 1, i + 1);
++        u1 += (size_t)snprintf(old1 + u1, sizeof old1 - u1, "v%02d\t1\t2\t3\t4\t0\t%d\t0\n", i, i + 1);
++    }
++    CHECK(duo_model_parse(&after, old2) == DUO_MAX_REMEMBERED);
++    CHECK(duo_model_find(&after, "w39") >= 0 && duo_model_find(&after, "w00") == -1);
++    CHECK(duo_model_find(&after, "w15") == -1 && duo_model_find(&after, "w16") >= 0);   // seq 1..16 dropped: the 24 most recent (seq 17..40) kept
++    CHECK(duo_model_parse(&after, old1) == DUO_MAX_REMEMBERED);
++    CHECK(duo_model_find(&after, "v39") >= 0 && duo_model_find(&after, "v00") == -1);   // DUO1: file order
++}
++
++static void serialization_and_bad_state(void) {
++    DuoModel m; duo_model_init(&m);
++    int rem;
++    duo_model_open(&m, "com.apple.mobilesafari", R(0, 48, 200, 300), NULL, 0, &rem);
++    duo_model_open(&m, "com.apple.Maps", R(10, 80, 200, 300), NULL, 0, &rem);
++    duo_model_set_frame(&m, "com.apple.mobilesafari", R(12.5, 60, 333, 444));
++    duo_model_set_minimized(&m, "com.apple.mobilesafari", 1);
++    duo_model_close(&m, "com.apple.Maps");
++    char buf[4096];
++    CHECK(duo_model_serialize(&m, buf, sizeof buf) > 0 && strncmp(buf, "DUO3\n", 5) == 0);
++    DuoModel back;
++    CHECK(duo_model_parse(&back, buf) == 2);
++    int i = duo_model_find(&back, "com.apple.mobilesafari");
++    CHECK(i >= 0 && duo_rect_equal(back.win[i].frame, R(12.5, 60, 333, 444)));
++    CHECK(back.win[i].minimized == 1 && back.win[i].open == 1);
++    CHECK(strcmp(back.win[i].bundle, "com.apple.mobilesafari") == 0);
++    CHECK(!back.win[duo_model_find(&back, "com.apple.Maps")].open);
++    CHECK(back.next_seq >= back.win[duo_model_find(&back, "com.apple.Maps")].seq);
++    char tiny[8];
++    CHECK(duo_model_serialize(&m, tiny, sizeof tiny) == -1);
++
++    /* unknown header: empty */
++    CHECK(duo_model_parse(&back, "NOPE\n") == -1 && back.count == 0);
++    CHECK(duo_model_parse(&back, "") == -1);
++
++    /* invalid numbers, sizes and duplicate keys are skipped; a bad line does not stop the rest */
++    const char *text =
++        "DUO3\n"
++        "good\tgood\t1\t2\t3\t4\t0\t1\t1\t5\n"
++        "nan.x\tnan.x\tnan\t2\t3\t4\t0\t1\t1\t0\n"
++        "inf.y\tinf.y\t1\tinf\t3\t4\t0\t1\t1\t0\n"
++        "nan.w\tnan.w\t1\t2\tnan\t4\t0\t1\t1\t0\n"
++        "neg.w\tneg.w\t1\t2\t-3\t4\t0\t1\t1\t0\n"
++        "zero.h\tzero.h\t1\t2\t3\t0\t0\t1\t1\t0\n"
++        "huge\thuge\t1\t2\t99999\t4\t0\t1\t1\t0\n"
++        "far\tfar\t1000000\t2\t3\t4\t0\t1\t1\t0\n"
++        "good\tgood\t9\t9\t9\t9\t0\t2\t1\t0\n"
++        "badnum\tbadnum\tx\t2\t3\t4\t0\t1\t1\t0\n"
++        "negz\tnegz\t1\t2\t3\t4\t0\t-1\t1\t0\n"
++        "bad\tid\tbad\t1\t2\t3\t4\t0\t1\t1\t0\n"
++        "tail\ttail\t1\t2\t3\t4\t0\t1\t0\t7\n";
++    CHECK(duo_model_parse(&back, text) == 2);
++    CHECK(duo_model_find(&back, "good") == 0 && duo_rect_equal(back.win[0].frame, R(1, 2, 3, 4)));
++    CHECK(duo_model_find(&back, "tail") == 1 && !back.win[1].open);
++    CHECK(duo_rect_valid(back.win[0].frame) && duo_rect_valid(back.win[1].frame));
++
++    /* more records than the table holds: cut at the limit (open ones are never pruned, so the cut is at 32) */
++    static char big[16384]; size_t used = (size_t)snprintf(big, sizeof big, "DUO3\n");
++    for (int i = 0; i < DUO_MAX_WINDOWS + 5; i++)
++        used += (size_t)snprintf(big + used, sizeof big - used, "w%d\tw%d\t1\t2\t3\t4\t0\t%d\t1\t0\n", i, i, i + 1);
++    CHECK(duo_model_parse(&back, big) == DUO_MAX_WINDOWS);
++}
++
++int main(void) {
++    policy_tests();
++    open_basics();
++    scene_bindings();
++    capacity_and_pruning();
++    respring_and_prune_on_load();
++    serialization_and_bad_state();
++    if (fails) { printf("model + policy: %d of %d check(s) failed\n", fails, checks); return 1; }
++    printf("model + policy: %d checks passed\n", checks);
++    return 0;
++}
+-- 
+2.56.1.windows.2
+

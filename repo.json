@@ -1,0 +1,20 @@
+{
+  "name": "Surface Duo Source",
+  "description": "Source oficial do Surface Duo (tipo builtin: ativa e registra o modulo nativo MilkyWay ja incorporado ao Jinsb).",
+  "icon": "icon.png",
+  "packages": [
+    {
+      "id": "com.surface.duo",
+      "name": "Surface Duo",
+      "version": "1.0.0",
+      "type": "builtin",
+      "builtin": "MilkyWay",
+      "author": "Surface Duo / MilkyWay Integration",
+      "description": "Fase 1 (revisao 2) para MilkyWay incorporado ao Jinsb. Requer compilacao do Jinsb com suporte builtin.",
+      "section": "Multitasking",
+      "icon": "icons/com.surface.duo.png",
+      "file": "packages/com.surface.duo-1.0.0.json",
+      "sha256": "ecb6e696ac19910b7349098552e7fbe480a20a89e5dcb35acc012f62947f223c"
+    }
+  ]
+}
